@@ -7,6 +7,7 @@ const { getEffectivePolicyByUid } = require("../utils/policyCommands");
 const applicationsRouter = require("./applications");
 
 const { requireDevice } = require("../middleware/deviceAuth");
+const { installTemplateAppsOnDevice } = require("../utils/policyTemplates");
 
 const router = express.Router();
 
@@ -155,6 +156,15 @@ router.post("/provisioning/complete", async (req, res) => {
       req,
       details: device_uid,
     });
+
+    // Device Owner is now confirmed active, so the silent installs can certainly
+    // run: resend any Policy Template app that hasn't been installed yet (an
+    // install sent at enrollment confirm is skipped if it is still in progress).
+    try {
+      await installTemplateAppsOnDevice(req.device, req, { inProgressMinutes: 2 });
+    } catch (e) {
+      console.error("Policy template install after provisioning failed:", e.message);
+    }
 
     res.json({ message: "Provisioning marked complete" });
   } catch (err) {
@@ -311,7 +321,8 @@ router.post("/required-apps/reinstall", async (req, res) => {
       const appRes = await pool.query(
         `SELECT a.*, aa.assigned_by FROM applications a
            JOIN application_assignments aa ON aa.application_id = a.id AND aa.device_id = $1
-          WHERE a.package_name = $2 AND a.install_type = 'Required' AND a.status = 'active' LIMIT 1`,
+          WHERE a.package_name = $2 AND a.status = 'active'
+            AND (a.install_type = 'Required' OR (a.install_type = 'Locked' AND a.template_app_id IS NOT NULL)) LIMIT 1`,
         [device.id, pkgName]
       );
       const app = appRes.rows[0];
@@ -327,7 +338,7 @@ router.post("/required-apps/reinstall", async (req, res) => {
       const pkg = await applicationsRouter.latestPackage(app);
       if (!pkg) continue;
       await pool.query("DELETE FROM device_apps WHERE device_id = $1 AND (package_name = $2 OR LOWER(app_name) = LOWER($3))", [device.id, pkgName, pkg.app_name]);
-      const r = await applicationsRouter.pushInstall(app, pkg, device, app.assigned_by, req, { force: true });
+      const r = await applicationsRouter.pushInstall(app, pkg, device, app.assigned_by, req, { force: true, inProgressMinutes: app.template_app_id ? 5 : 10 });
       if (r.ok) sent++;
     }
     res.json({ reinstall_sent: sent });
@@ -642,12 +653,15 @@ router.get("/apps/packages/:id/download", async (req, res) => {
     const device = deviceResult.rows[0];
     if (!device) return res.status(404).json({ error: "Device not found" });
 
+    // Policy Template apps keep their APK once, in policy_template_apps.
     const pkgResult = await pool.query(
-      "SELECT app_name, apk_data FROM app_packages WHERE id = $1 AND organization_id = $2",
+      `SELECT p.app_name, COALESCE(p.apk_data, t.apk_data) AS apk_data
+       FROM app_packages p LEFT JOIN policy_template_apps t ON t.id = p.template_app_id
+       WHERE p.id = $1 AND p.organization_id = $2`,
       [id, device.organization_id]
     );
     const pkg = pkgResult.rows[0];
-    if (!pkg) return res.status(404).json({ error: "Package not found" });
+    if (!pkg || !pkg.apk_data) return res.status(404).json({ error: "Package not found" });
 
     res.setHeader("Content-Type", "application/vnd.android.package-archive");
     res.setHeader("Content-Disposition", `attachment; filename="${pkg.app_name.replace(/[^a-zA-Z0-9._-]/g, "_")}.apk"`);

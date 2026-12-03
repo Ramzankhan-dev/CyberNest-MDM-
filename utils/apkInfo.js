@@ -9,7 +9,7 @@ async function readApkInfo(filePath) {
   const pkg = manifest && manifest.package ? String(manifest.package).trim() : "";
   const versionName = manifest && manifest.versionName != null ? String(manifest.versionName).trim() : "";
   const versionCode = manifest && manifest.versionCode != null ? String(manifest.versionCode) : "";
-  return { packageName: pkg, versionName: versionName || versionCode || null };
+  return { packageName: pkg, versionName: versionName || versionCode || null, versionCode: versionCode || null };
 }
 
 module.exports = { readApkInfo };

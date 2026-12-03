@@ -28,6 +28,13 @@ function removeTempFile(file) {
   if (file && file.path) fs.promises.unlink(file.path).catch(() => {});
 }
 
+// Applications synced from a Super Admin Policy Template are Locked and can
+// only be changed by the Super Admin (by editing the template).
+function templateLockedError(app) {
+  if (!app || !app.template_app_id) return null;
+  return "This application is managed by a Policy Template — only the Super Admin can change or remove it";
+}
+
 function isValidPackage(pkg) {
   return /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(pkg);
 }
@@ -139,8 +146,11 @@ router.get("/", requireAuth, async (req, res) => {
               (SELECT COUNT(DISTINCT device_id) FROM application_assignments aa WHERE aa.application_id = a.id) AS assigned_devices_count,
               (SELECT COUNT(DISTINCT da.device_id) FROM device_apps da JOIN devices dv ON da.device_id = dv.id
                 WHERE da.package_name = a.package_name AND dv.organization_id = a.organization_id) AS installed_count,
-              pk.id AS package_id, pk.file_size_bytes, pk.uploaded_at AS apk_uploaded_at
+              pk.id AS package_id, pk.file_size_bytes, pk.uploaded_at AS apk_uploaded_at,
+              pt.name AS template_name, pt.code AS template_code
        FROM applications a
+       LEFT JOIN policy_template_apps pta ON pta.id = a.template_app_id
+       LEFT JOIN policy_templates pt ON pt.id = pta.template_id
        LEFT JOIN LATERAL (
          SELECT p.id, p.file_size_bytes, p.uploaded_at FROM app_packages p
          WHERE p.organization_id = a.organization_id AND p.package_name = a.package_name
@@ -208,6 +218,7 @@ router.put("/:id", requireAuth, orgAdminOnly, upload.single("apk"), async (req, 
     const existing = await pool.query("SELECT * FROM applications WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
     const current = existing.rows[0];
     if (!current) { removeTempFile(req.file); return res.status(404).json({ error: "Application not found" }); }
+    if (templateLockedError(current)) { removeTempFile(req.file); return res.status(403).json({ error: templateLockedError(current) }); }
 
     let info = null;
     let corrected = null;
@@ -327,7 +338,11 @@ async function recordAssignment(applicationId, deviceId, userId) {
 
 // Pushes the silent APK install to one device.
 // Returns { ok: true, command_id } or { ok: false, code, error }.
-async function pushInstall(application, pkg, device, userId, req, { force = false } = {}) {
+// Options:
+//   priority        — stored on the command row; > 0 also asks FCM for high-priority delivery
+//                     (used for Policy Template installs right after enrollment).
+//   inProgressMinutes — how long an unacknowledged install blocks sending it again.
+async function pushInstall(application, pkg, device, userId, req, { force = false, priority = 0, inProgressMinutes = 10 } = {}) {
   if (!device.fcm_token) return { ok: false, code: 409, error: "Device is not enrolled yet" };
 
   // Check first: is the app already on this device (matched by package name or app name)?
@@ -341,19 +356,19 @@ async function pushInstall(application, pkg, device, userId, req, { force = fals
 
   const inProgress = await pool.query(
     `SELECT 1 FROM commands WHERE device_id = $1 AND package_id = $2 AND command_type = 'install_app'
-       AND status IN ('pending', 'sent') AND issued_at > NOW() - INTERVAL '10 minutes'`,
-    [device.id, pkg.id]
+       AND status IN ('pending', 'sent') AND issued_at > NOW() - make_interval(mins => $3::int)`,
+    [device.id, pkg.id, inProgressMinutes]
   );
   if (inProgress.rows.length > 0) {
     return { ok: false, code: 409, already: true, error: `"${pkg.app_name}" is already being installed on this device` };
   }
 
   const commandLog = await pool.query(
-    `INSERT INTO commands (device_id, command_type, issued_by, status, package_id) VALUES ($1, 'install_app', $2, 'pending', $3) RETURNING id`,
-    [device.id, userId, pkg.id]
+    `INSERT INTO commands (device_id, command_type, issued_by, status, package_id, priority) VALUES ($1, 'install_app', $2, 'pending', $3, $4) RETURNING id`,
+    [device.id, userId, pkg.id, priority]
   );
   try {
-    await admin.messaging().send({
+    const message = {
       token: device.fcm_token,
       data: {
         command: "install_app",
@@ -362,8 +377,12 @@ async function pushInstall(application, pkg, device, userId, req, { force = fals
         package_name: pkg.package_name,
         app_name: pkg.app_name,
         version_name: pkg.version_name || "",
+        // Locked apps: the agent blocks uninstall as soon as the install succeeds.
+        locked: application.install_type === "Locked" ? "1" : "0",
       },
-    });
+    };
+    if (priority > 0) message.android = { priority: "high" };
+    await admin.messaging().send(message);
     await pool.query("UPDATE commands SET status = 'sent' WHERE id = $1", [commandLog.rows[0].id]);
     await recordAssignment(application.id, device.id, userId);
     await logAudit({ userId, organizationId: pkg.organization_id, action: "app_install_pushed", status: "success", req, details: `${pkg.app_name} -> ${device.device_uid}` });
@@ -492,6 +511,8 @@ router.post("/:id/unassign", requireAuth, orgAdminOnly, async (req, res) => {
       return res.status(404).json({ error: "Application not found" });
     }
 
+    if (templateLockedError(app)) return res.status(403).json({ error: templateLockedError(app) });
+
     const { devices, requested } = await resolveTargetDevices(app.organization_id, req.body);
     if (requested === 0) return res.status(400).json({ error: "Select at least one device or department" });
 
@@ -520,6 +541,8 @@ router.post("/:id/unassign", requireAuth, orgAdminOnly, async (req, res) => {
 router.patch("/:id/block", requireAuth, orgAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
+    const owned = await pool.query("SELECT * FROM applications WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
+    if (owned.rows[0] && templateLockedError(owned.rows[0])) return res.status(403).json({ error: templateLockedError(owned.rows[0]) });
     const appResult = await pool.query("UPDATE applications SET status = 'blocked', updated_at = NOW() WHERE id = $1 AND organization_id = $2 RETURNING *", [id, req.user.organization_id]);
     const app = appResult.rows[0];
     if (!app) return res.status(404).json({ error: "Application not found" });
@@ -570,6 +593,7 @@ router.delete("/:id", requireAuth, orgAdminOnly, async (req, res) => {
     const existing = await client.query("SELECT * FROM applications WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
     if (existing.rows.length === 0) return res.status(404).json({ error: "Application not found" });
     const app = existing.rows[0];
+    if (templateLockedError(app)) return res.status(403).json({ error: templateLockedError(app) });
 
     const devices = await devicesWithAppInstalled(app.organization_id, app.package_name);
     let uninstallsSent = 0;

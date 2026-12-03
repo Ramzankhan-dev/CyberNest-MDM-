@@ -5,6 +5,24 @@ const requireAuth = require("../middleware/auth");
 const requireSuperAdmin = require("../middleware/superAdmin");
 const logAudit = require("../utils/auditLog");
 const { isEmailVerified, consumeVerification, NOT_VERIFIED_MESSAGE } = require("../utils/emailVerification");
+const { switchOrganizationTemplate } = require("../utils/policyTemplates");
+
+// "" / null / "none" = No Policy Template. Returns { id } or { error }.
+async function resolvePolicyTemplateId(value) {
+  if (value === undefined || value === null || value === "" || value === "none") return { id: null };
+  if (!/^\d+$/.test(String(value))) return { error: "Policy template not found" };
+  const r = await pool.query("SELECT id FROM policy_templates WHERE id = $1", [value]);
+  if (r.rows.length === 0) return { error: "Policy template not found" };
+  return { id: r.rows[0].id };
+}
+
+function templateSummaryText(s) {
+  if (!s) return "";
+  const parts = [];
+  if (s.synced) parts.push(`${s.synced} template app(s) synced, install sent to ${s.installs_sent} device(s)`);
+  if (s.removed) parts.push(`${s.removed} app(s) removed, uninstall sent to ${s.uninstalls_sent} device(s)`);
+  return parts.length ? ` — ${parts.join("; ")}` : "";
+}
 
 const router = express.Router();
 
@@ -54,8 +72,10 @@ router.get("/", requireAuth, requireSuperAdmin, async (req, res) => {
               (SELECT COUNT(*) FROM employees e JOIN departments d ON e.department_id = d.id WHERE d.organization_id = o.id AND e.role = 'DepartmentManager') AS manager_count,
               (SELECT COUNT(*) FROM devices dv WHERE dv.organization_id = o.id) AS device_count,
               (SELECT COUNT(*) FROM policies p WHERE p.organization_id = o.id) AS policy_count,
-              (SELECT u.name FROM users u WHERE u.organization_id = o.id AND u.is_super_admin = FALSE ORDER BY u.id LIMIT 1) AS admin_name
+              (SELECT u.name FROM users u WHERE u.organization_id = o.id AND u.is_super_admin = FALSE ORDER BY u.id LIMIT 1) AS admin_name,
+              pt.name AS policy_template_name, pt.code AS policy_template_code
        FROM organizations o
+       LEFT JOIN policy_templates pt ON pt.id = o.policy_template_id
        ${whereClause}
        ORDER BY ${orderBy}
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -115,13 +135,16 @@ router.post("/", requireAuth, requireSuperAdmin, async (req, res) => {
     const dupCode = await pool.query("SELECT id FROM organizations WHERE code = $1", [code]);
     if (dupCode.rows.length > 0) return res.status(409).json({ error: "Organization code already exists" });
 
+    const tpl = await resolvePolicyTemplateId(req.body.policy_template_id);
+    if (tpl.error) return res.status(400).json({ error: tpl.error });
+
     // The email must be proven to exist (OTP sent to it and entered back)
     if (!(await isEmailVerified(email, req.user.id))) return res.status(400).json({ error: NOT_VERIFIED_MESSAGE });
 
     const orgResult = await pool.query(
-      `INSERT INTO organizations (name, code, industry, email, contact_number, country, city, address, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-      [name.trim(), code, industry, email, contact_number || null, country, city || null, address || null, status || "active"]
+      `INSERT INTO organizations (name, code, industry, email, contact_number, country, city, address, status, policy_template_id, policy_template_assigned_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $10::int IS NULL THEN NULL ELSE NOW() END) RETURNING *`,
+      [name.trim(), code, industry, email, contact_number || null, country, city || null, address || null, status || "active", tpl.id]
     );
     const org = orgResult.rows[0];
 
@@ -140,7 +163,19 @@ router.post("/", requireAuth, requireSuperAdmin, async (req, res) => {
     await consumeVerification(email, req.user.id);
     await logAudit({ userId: req.user.id, organizationId: org.id, action: "organization_created", status: "success", req, details: org.name });
 
-    res.status(201).json({ message: "Organization created", organization: org });
+    // The template's apps become the organization's Locked applications right away
+    // (a new organization has no devices yet, so nothing is installed now).
+    let templateSync = null;
+    if (tpl.id) {
+      try {
+        templateSync = await switchOrganizationTemplate(org.id, null, tpl.id, req.user.id, req);
+      } catch (syncErr) {
+        console.error(syncErr);
+        return res.status(201).json({ message: "Organization created, but its policy template apps could not be synced — open Edit and save the template again", organization: org });
+      }
+    }
+
+    res.status(201).json({ message: `Organization created${templateSummaryText(templateSync)}`, organization: org, template_sync: templateSync });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -160,6 +195,15 @@ router.put("/:id", requireAuth, requireSuperAdmin, async (req, res) => {
       if (dupName.rows.length > 0) return res.status(409).json({ error: "Organization name already exists" });
     }
 
+    // policy_template_id is only changed when the field is sent.
+    const templateFieldSent = Object.prototype.hasOwnProperty.call(req.body, "policy_template_id");
+    const tpl = templateFieldSent ? await resolvePolicyTemplateId(req.body.policy_template_id) : { id: undefined };
+    if (tpl.error) return res.status(400).json({ error: tpl.error });
+    const before = await pool.query("SELECT policy_template_id FROM organizations WHERE id = $1", [id]);
+    if (before.rows.length === 0) return res.status(404).json({ error: "Organization not found" });
+    const oldTemplateId = before.rows[0].policy_template_id || null;
+    const templateChanged = templateFieldSent && (tpl.id || null) !== oldTemplateId;
+
     const result = await pool.query(
       `UPDATE organizations SET
         name = COALESCE($1, name), industry = COALESCE($2, industry),
@@ -169,9 +213,28 @@ router.put("/:id", requireAuth, requireSuperAdmin, async (req, res) => {
       [name, industry, contact_number, country, city, address, id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: "Organization not found" });
+    let organization = result.rows[0];
 
     await logAudit({ userId: req.user.id, organizationId: id, action: "organization_updated", status: "success", req });
-    res.json({ message: "Organization updated", organization: result.rows[0] });
+
+    // Assign / switch / remove the policy template: old template apps that the new
+    // one doesn't have are uninstalled, the new template's apps are installed (Locked).
+    let templateSync = null;
+    if (templateChanged) {
+      const upd = await pool.query(
+        "UPDATE organizations SET policy_template_id = $1, policy_template_assigned_at = CASE WHEN $1::int IS NULL THEN NULL ELSE NOW() END WHERE id = $2 RETURNING *",
+        [tpl.id, id]
+      );
+      organization = upd.rows[0];
+      try {
+        templateSync = await switchOrganizationTemplate(organization.id, oldTemplateId, tpl.id, req.user.id, req);
+      } catch (syncErr) {
+        console.error(syncErr);
+        return res.status(500).json({ error: "Organization saved, but syncing its policy template apps failed — try saving again" });
+      }
+    }
+
+    res.json({ message: `Organization updated${templateSummaryText(templateSync)}`, organization, template_sync: templateSync });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });

@@ -11,6 +11,7 @@ const { getDevicePolicies, mergePolicies, pushView, buildCommandsForPolicy, buil
 const { cleanImei } = require("../utils/imei");
 const { resolveImeiForDevice } = require("../utils/imeiDedupe");
 const { requireDevice, issueNewToken } = require("../middleware/deviceAuth");
+const { installTemplateAppsOnDevice } = require("../utils/policyTemplates");
 
 const router = express.Router();
 
@@ -101,6 +102,16 @@ router.post("/confirm", async (req, res) => {
     // X-Device-Token-Issued header. Only its hash is stored.
     const deviceToken = await issueNewToken(device.id, res);
     await logAudit({ organizationId: device.organization_id, action: "device_enrollment_confirm", status: "success", req, details: device_uid });
+
+    // Top priority: the organization's Policy Template apps are assigned (Locked)
+    // and their silent installs are pushed before anything else is sent.
+    if (fcm_token) {
+      try {
+        await installTemplateAppsOnDevice(device, req);
+      } catch (e) {
+        console.error("Policy template install on enrollment failed:", e.message); // enrollment still succeeds
+      }
+    }
 
     // FR-09/FR-10 + BR-05: apply the enrollment profile's default policy
     // right away, the moment enrollment completes.
