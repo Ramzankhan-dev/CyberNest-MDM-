@@ -3,12 +3,14 @@
 All SQL scripts live here. Run them in the **Supabase SQL Editor**.
 
 ## Existing database (Supabase, already live)
-Everything up to `030_…` has already been applied. For a new change, run
-only the new file (e.g. `031_add_security_hardening.sql`). Every script uses
-`IF NOT EXISTS` / `ON CONFLICT`, so running one twice is harmless.
+Everything up to `030_…` has already been applied. After that, run each new
+file once, in order: `031_add_security_hardening.sql` (before deploying the
+security update), then `032_drop_api_keys.sql` (after deploying the backend
+that no longer uses API keys). Every script uses `IF NOT EXISTS` /
+`IF EXISTS`, so running one twice is harmless.
 
 ## New / empty database
-Run the numbered files **in order**: `001_…` → `031_…`.
+Run the numbered files **in order**: `001_…` → `032_…`.
 This order was checked on a fresh PostgreSQL 16 database: every file runs
 once, top to bottom, without errors.
 
@@ -19,7 +21,7 @@ once, top to bottom, without errors.
 > and run them before `001_…`.
 
 ## New migration
-Add the next number, e.g. `032_add_something.sql`, write it with
+Add the next number, e.g. `033_add_something.sql`, write it with
 `IF NOT EXISTS`, and note in the commit message that it must be run.
 
 ## `one-time/`

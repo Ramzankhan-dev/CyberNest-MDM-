@@ -57,7 +57,7 @@ app.use((req, res, next) => {
 app.disable("x-powered-by");
 // Secrets/hashes stored in the database are never sent back in any API
 // response, even if a route returns a full row (SELECT *).
-const HIDDEN_FIELDS = new Set(["device_token_hash", "password_hash", "otp_hash", "refresh_token", "key_hash"]);
+const HIDDEN_FIELDS = new Set(["device_token_hash", "password_hash", "otp_hash", "refresh_token"]);
 app.set("json replacer", (key, value) => (HIDDEN_FIELDS.has(key) ? undefined : value));
 app.use(express.json({ limit: "2mb" }));
 

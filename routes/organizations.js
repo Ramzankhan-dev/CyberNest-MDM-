@@ -256,7 +256,6 @@ router.delete("/:id", requireAuth, requireSuperAdmin, async (req, res) => {
       await client.query("DELETE FROM policies WHERE organization_id = $1", [id]);
       await client.query("DELETE FROM audit_logs WHERE organization_id = $1 OR user_id IN (SELECT id FROM users WHERE organization_id = $1 AND is_super_admin = FALSE)", [id]);
       await client.query("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE organization_id = $1 AND is_super_admin = FALSE)", [id]);
-      await client.query("DELETE FROM api_keys WHERE user_id IN (SELECT id FROM users WHERE organization_id = $1 AND is_super_admin = FALSE)", [id]);
       await client.query("DELETE FROM password_reset_tokens WHERE user_id IN (SELECT id FROM users WHERE organization_id = $1 AND is_super_admin = FALSE)", [id]);
       await client.query("DELETE FROM users WHERE organization_id = $1 AND is_super_admin = FALSE", [id]);
       await client.query("DELETE FROM organizations WHERE id = $1", [id]);

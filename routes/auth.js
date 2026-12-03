@@ -430,37 +430,6 @@ router.patch("/change-password", requireAuth, async (req, res) => {
   }
 });
 
-router.post("/api-keys", requireAuth, async (req, res) => {
-  try {
-    const rawKey = "cn_live_" + crypto.randomBytes(24).toString("hex");
-    const keyHash = crypto.createHash("sha256").update(rawKey).digest("hex");
-    const keyPrefix = rawKey.slice(0, 14);
-
-    await pool.query(
-      "INSERT INTO api_keys (user_id, key_hash, key_prefix) VALUES ($1, $2, $3)",
-      [req.user.id, keyHash, keyPrefix]
-    );
-
-    res.status(201).json({ message: "API key created", key: rawKey });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Server error" });
-  }
-});
-
-router.get("/api-keys", requireAuth, async (req, res) => {
-  try {
-    const result = await pool.query(
-      "SELECT id, key_prefix, created_at FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC",
-      [req.user.id]
-    );
-    res.json(result.rows);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Server error" });
-  }
-});
-
 // ===================== EMPLOYEE LOGIN (SRS-A04) =====================
 // Separate from the Admin/SuperAdmin login above — a different table
 // (employees, not users), a different id space, and JWTs carry
