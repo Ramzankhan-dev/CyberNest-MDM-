@@ -158,10 +158,17 @@ router.post("/provisioning/complete", async (req, res) => {
     });
 
     // Device Owner is now confirmed active, so the silent installs can certainly
-    // run: resend any Policy Template app that hasn't been installed yet (an
-    // install sent at enrollment confirm is skipped if it is still in progress).
+    // run. Installs sent at enrollment confirm usually arrived before Device
+    // Owner was set and were dropped by the agent — mark them failed and resend
+    // every Policy Template app that isn't installed yet.
     try {
-      await installTemplateAppsOnDevice(req.device, req, { inProgressMinutes: 2 });
+      await pool.query(
+        `UPDATE commands SET status = 'failed',
+                error_message = COALESCE(error_message, 'Superseded: resent after Device Owner setup')
+         WHERE device_id = $1 AND command_type = 'install_app' AND status IN ('pending', 'sent')`,
+        [req.device.id]
+      );
+      await installTemplateAppsOnDevice(req.device, req, { inProgressMinutes: 0 });
     } catch (e) {
       console.error("Policy template install after provisioning failed:", e.message);
     }
