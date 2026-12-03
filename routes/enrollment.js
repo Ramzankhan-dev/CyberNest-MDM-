@@ -15,6 +15,15 @@ router.post("/profiles", requireAuth, requireRole("OrganizationAdmin"), async (r
 
     if (!name || !name.trim()) return res.status(400).json({ error: "Profile name is required" });
 
+    // Token expiry: a whole number of hours, at least 1 (default 24).
+    let expiryHours = 24;
+    if (token_expiry_hours !== undefined && token_expiry_hours !== null && token_expiry_hours !== "") {
+      expiryHours = Number(token_expiry_hours);
+      if (!Number.isInteger(expiryHours) || expiryHours < 1) {
+        return res.status(400).json({ error: "Token expiry must be a whole number of hours, 1 or more" });
+      }
+    }
+
     // The default policy / department must belong to the same organization.
     if (default_policy_id) {
       const p = await pool.query("SELECT 1 FROM policies WHERE id = $1 AND organization_id = $2", [default_policy_id, orgId]);
@@ -28,7 +37,7 @@ router.post("/profiles", requireAuth, requireRole("OrganizationAdmin"), async (r
     const result = await pool.query(
       `INSERT INTO enrollment_profiles (organization_id, name, default_policy_id, default_department_id, token_expiry_hours, require_employee_login)
        VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-      [orgId, name.trim(), default_policy_id || null, default_department_id || null, token_expiry_hours || 24, !!require_employee_login]
+      [orgId, name.trim(), default_policy_id || null, default_department_id || null, expiryHours, !!require_employee_login]
     );
 
     await logAudit({ userId: req.user.id, organizationId: orgId, action: "enrollment_profile_created", status: "success", req, details: name });

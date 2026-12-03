@@ -36,22 +36,25 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
       if (d.rows.length === 0) return res.status(400).json({ error: "Department not found" });
     }
 
-    // Optional: bind this QR to a pre-approved company device — only a phone
-    // with that Serial Number (and IMEI, if one was registered) can use it.
-    let preApprovedId = null;
-    if (pre_approved_device_id !== undefined && pre_approved_device_id !== null && pre_approved_device_id !== "") {
-      if (!/^\d+$/.test(String(pre_approved_device_id))) return res.status(400).json({ error: "Pre-approved device not found" });
-      const pa = await pool.query("SELECT id, status FROM pre_approved_devices WHERE id = $1 AND org_id = $2", [pre_approved_device_id, req.user.organization_id]);
-      if (!pa.rows[0]) return res.status(400).json({ error: "Pre-approved device not found" });
-      if (pa.rows[0].status !== "available") return res.status(409).json({ error: "This pre-approved device is already enrolled" });
-      preApprovedId = pa.rows[0].id;
+    // Required: every QR is bound to a pre-assigned (pre-approved) company
+    // device of this organization — only a phone with that Serial Number (and
+    // IMEI, if one was registered) can enroll with it.
+    if (pre_approved_device_id === undefined || pre_approved_device_id === null || pre_approved_device_id === "") {
+      return res.status(400).json({ error: "Select a pre-assigned device before generating an enrollment QR code" });
     }
+    if (!/^\d+$/.test(String(pre_approved_device_id))) return res.status(400).json({ error: "Pre-assigned device not found" });
+    const pa = await pool.query("SELECT id, status FROM pre_approved_devices WHERE id = $1 AND org_id = $2", [pre_approved_device_id, req.user.organization_id]);
+    if (!pa.rows[0]) return res.status(400).json({ error: "Pre-assigned device not found" });
+    if (pa.rows[0].status !== "available") return res.status(409).json({ error: "This pre-assigned device is already enrolled" });
+    const preApprovedId = pa.rows[0].id;
 
     let expiryHours = 24;
     if (enrollment_profile_id) {
       const profile = await pool.query("SELECT token_expiry_hours FROM enrollment_profiles WHERE id = $1 AND organization_id = $2", [enrollment_profile_id, req.user.organization_id]);
       if (!profile.rows[0]) return res.status(400).json({ error: "Enrollment profile not found" });
       expiryHours = profile.rows[0].token_expiry_hours;
+      // Profiles saved before expiry was validated may hold 0 / negative hours.
+      if (!(Number(expiryHours) >= 1)) expiryHours = 24;
     } else {
       // SRS-017: fall back to the organization's configured default QR expiry
       const orgSettings = await pool.query("SELECT default_qr_expiry_hours FROM organization_settings WHERE organization_id = $1", [req.user.organization_id]);
@@ -199,10 +202,18 @@ router.get("/", requireAuth, async (req, res) => {
   try {
     const { search, status, department_id, android_version, sort, page = 1, limit = 50, organization_id } = req.query;
     const orgId = req.user.is_super_admin ? organization_id : req.user.organization_id;
-    if (!orgId) return res.status(400).json({ error: "organization_id is required" });
+    // Super Admin without organization_id = devices of all organizations
+    // (dashboard Online / Offline cards).
+    if (!orgId && !req.user.is_super_admin) return res.status(400).json({ error: "organization_id is required" });
 
-    const conditions = ["dv.organization_id = $1"];
-    const params = [orgId];
+    const conditions = [];
+    const params = [];
+    if (orgId) {
+      params.push(orgId);
+      conditions.push(`dv.organization_id = $${params.length}`);
+    } else {
+      conditions.push("TRUE");
+    }
 
     if (search) {
       params.push(`%${search}%`);
@@ -262,6 +273,7 @@ router.get("/", requireAuth, async (req, res) => {
       `SELECT dv.*, e.name AS assigned_employee_name, e.id AS assigned_employee_id,
               e.email AS assigned_employee_email, e.phone_number AS assigned_employee_phone, e.designation AS assigned_employee_designation,
               d.name AS department_name, ep.name AS enrollment_profile_name,
+              (SELECT o.name FROM organizations o WHERE o.id = dv.organization_id) AS organization_name,
               CASE WHEN dv.enrollment_profile_id IS NOT NULL THEN 'Profile Enrollment' ELSE 'Normal Enrollment' END AS enrollment_type
        FROM devices dv
        LEFT JOIN employees e ON e.device_id = dv.id
