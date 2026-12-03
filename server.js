@@ -21,6 +21,7 @@ const reportRoutes = require("./routes/reports");
 const managerReportRoutes = require("./routes/managerReports");
 const emailVerificationRoutes = require("./routes/emailVerification");
 const policyTemplateRoutes = require("./routes/policyTemplates");
+const preApprovedDeviceRoutes = require("./routes/preApprovedDevices");
 
 const app = express();
 
@@ -86,6 +87,7 @@ app.use("/api/reports", reportRoutes);
 app.use("/api/manager-reports", managerReportRoutes);
 app.use("/api/email-verification", emailVerificationRoutes);
 app.use("/api/policy-templates", policyTemplateRoutes);
+app.use("/api/pre-approved-devices", preApprovedDeviceRoutes);
 
 const PORT = process.env.PORT || 5000;
 if (require.main === module) {

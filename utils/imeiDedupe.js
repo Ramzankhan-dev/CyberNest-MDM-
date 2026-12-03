@@ -37,6 +37,12 @@ async function mergeIntoExisting(pool, keep, dupe, imei) {
     await client.query("UPDATE device_policies SET device_id = $1 WHERE device_id = $2", [keep.id, dupe.id]);
     await client.query("UPDATE commands SET device_id = $1 WHERE device_id = $2", [keep.id, dupe.id]);
     await client.query("DELETE FROM device_apps WHERE device_id = $1", [dupe.id]);
+    // A pre-approved company device claimed by the new enrollment moves to the kept row
+    // (otherwise deleting the new row would release it again).
+    await client.query("UPDATE pre_approved_devices SET enrolled_device_id = $1 WHERE enrolled_device_id = $2", [keep.id, dupe.id]);
+    if (dupe.pre_approved_device_id) {
+      await client.query("UPDATE devices SET pre_approved_device_id = $1 WHERE id = $2", [dupe.pre_approved_device_id, keep.id]);
+    }
     await client.query("DELETE FROM devices WHERE id = $1", [dupe.id]);
 
     const employeeName = dupeEmp.length ? (dupe.employee_name || keep.employee_name) : (keep.employee_name || dupe.employee_name);

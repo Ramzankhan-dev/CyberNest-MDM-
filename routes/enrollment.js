@@ -3,6 +3,7 @@ const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
 const requireRole = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
+const { checkPreApprovedForToken } = require("../utils/preApprovedDevices");
 
 const router = express.Router();
 
@@ -111,6 +112,7 @@ router.get("/validate/:device_uid", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT dv.device_uid, dv.status, dv.fcm_token, dv.token_expires_at, dv.enrollment_method,
+              dv.id, dv.organization_id, dv.pre_approved_device_id,
               org.name AS organization_name,
               ep.name AS enrollment_profile_name,
               ep.require_employee_login,
@@ -140,6 +142,25 @@ router.get("/validate/:device_uid", async (req, res) => {
       return res.status(409).json({ error: "This device is already managed" });
     }
 
+    // QR bound to a pre-approved company device: check the phone's hardware now
+    // (the agent sends serial_number / imei1 / imei2 as query parameters) so a
+    // personal phone is refused before anything is shown. /confirm checks again.
+    let preApprovedName = null;
+    if (device.pre_approved_device_id) {
+      const hw = { serial_number: req.query.serial_number, imei1: req.query.imei1, imei2: req.query.imei2 };
+      const check = await checkPreApprovedForToken(pool, device, hw, { requireHardware: !!req.query.serial_number || !!req.query.hw });
+      if (check.error) {
+        await logAudit({
+          organizationId: device.organization_id,
+          action: check.status === 403 ? "device_hardware_verification_failed" : "device_enrollment_validate",
+          status: "failed", req,
+          details: `${device_uid} — ${check.record ? check.record.device_name + ": " : ""}${check.error} (reported serial ${req.query.serial_number || "none"})`,
+        });
+        return res.status(check.status).json({ error: check.error });
+      }
+      preApprovedName = check.record.device_name;
+    }
+
     await logAudit({ action: "device_enrollment_validate", status: "success", req, details: device_uid });
     res.json({
       valid: true,
@@ -148,6 +169,8 @@ router.get("/validate/:device_uid", async (req, res) => {
       policy_name: device.policy_name || null,
       enrollment_method: device.enrollment_method || "QR Code",
       require_employee_login: !!device.require_employee_login,
+      hardware_verification_required: !!device.pre_approved_device_id,
+      pre_approved_device_name: preApprovedName,
     });
   } catch (err) {
     console.error(err);

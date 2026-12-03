@@ -12,6 +12,7 @@ const { cleanImei } = require("../utils/imei");
 const { resolveImeiForDevice } = require("../utils/imeiDedupe");
 const { requireDevice, issueNewToken } = require("../middleware/deviceAuth");
 const { installTemplateAppsOnDevice } = require("../utils/policyTemplates");
+const { checkPreApprovedForToken } = require("../utils/preApprovedDevices");
 
 const router = express.Router();
 
@@ -23,7 +24,7 @@ const router = express.Router();
 // gets turned into a QR code on the frontend later.
 router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), async (req, res) => {
   try {
-    const { employee_name, enrollment_profile_id, department_id } = req.body;
+    const { employee_name, enrollment_profile_id, department_id, pre_approved_device_id } = req.body;
     const device_uid = crypto.randomBytes(8).toString("hex"); // e.g. "a1b2c3d4e5f6a7b8"
     // "unassigned" is a frontend-only pseudo-department (the "Unassigned
     // Devices" bucket) — it is not a real department id, so store null.
@@ -33,6 +34,17 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
     if (resolvedDepartmentId) {
       const d = await pool.query("SELECT 1 FROM departments WHERE id = $1 AND organization_id = $2", [resolvedDepartmentId, req.user.organization_id]);
       if (d.rows.length === 0) return res.status(400).json({ error: "Department not found" });
+    }
+
+    // Optional: bind this QR to a pre-approved company device — only a phone
+    // with that Serial Number (and IMEI, if one was registered) can use it.
+    let preApprovedId = null;
+    if (pre_approved_device_id !== undefined && pre_approved_device_id !== null && pre_approved_device_id !== "") {
+      if (!/^\d+$/.test(String(pre_approved_device_id))) return res.status(400).json({ error: "Pre-approved device not found" });
+      const pa = await pool.query("SELECT id, status FROM pre_approved_devices WHERE id = $1 AND org_id = $2", [pre_approved_device_id, req.user.organization_id]);
+      if (!pa.rows[0]) return res.status(400).json({ error: "Pre-approved device not found" });
+      if (pa.rows[0].status !== "available") return res.status(409).json({ error: "This pre-approved device is already enrolled" });
+      preApprovedId = pa.rows[0].id;
     }
 
     let expiryHours = 24;
@@ -48,9 +60,9 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
     const tokenExpiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1000);
 
     const result = await pool.query(
-      `INSERT INTO devices (device_uid, employee_name, status, organization_id, enrollment_profile_id, token_expires_at, department_id)
-       VALUES ($1, $2, 'pending', $3, $4, $5, $6) RETURNING *`,
-      [device_uid, employee_name || null, req.user.organization_id, enrollment_profile_id || null, tokenExpiresAt, resolvedDepartmentId]
+      `INSERT INTO devices (device_uid, employee_name, status, organization_id, enrollment_profile_id, token_expires_at, department_id, pre_approved_device_id)
+       VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7) RETURNING *`,
+      [device_uid, employee_name || null, req.user.organization_id, enrollment_profile_id || null, tokenExpiresAt, resolvedDepartmentId, preApprovedId]
     );
 
     res.status(201).json({ message: "Enrollment token generated", device: result.rows[0] });
@@ -65,7 +77,8 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
 // from the QR code during provisioning, to finish enrollment.
 router.post("/confirm", async (req, res) => {
   try {
-    const { device_uid, imei, model, android_version, fcm_token } = req.body;
+    const { device_uid, model, android_version, fcm_token, serial_number, imei1, imei2 } = req.body;
+    const imei = req.body.imei || imei1;
     if (!device_uid) {
       return res.status(400).json({ error: "device_uid is required" });
     }
@@ -89,12 +102,39 @@ router.post("/confirm", async (req, res) => {
       return res.status(409).json({ error: "This enrollment code has already been used" });
     }
 
+    // Pre-approved company device: the scanning phone's Serial Number (and IMEI,
+    // when the admin registered one) must match, otherwise enrollment is refused
+    // and the pre-approved device stays available.
+    if (pendingDevice.pre_approved_device_id) {
+      const check = await checkPreApprovedForToken(pool, pendingDevice, { serial_number, imei1, imei2, imei });
+      if (check.error) {
+        await logAudit({
+          organizationId: pendingDevice.organization_id,
+          action: check.status === 403 ? "device_hardware_verification_failed" : "device_enrollment_confirm",
+          status: "failed", req,
+          details: `${device_uid} — ${check.record ? check.record.device_name + ": " : ""}${check.error} (reported serial ${serial_number || "none"})`,
+        });
+        return res.status(check.status).json({ error: check.error });
+      }
+      // Claim it atomically — two phones racing with QR codes for the same record can't both win.
+      const claimed = await pool.query(
+        `UPDATE pre_approved_devices SET status = 'enrolled', enrolled_device_id = $1, enrolled_at = NOW()
+         WHERE id = $2 AND status = 'available' RETURNING id`,
+        [pendingDevice.id, pendingDevice.pre_approved_device_id]
+      );
+      if (claimed.rows.length === 0) {
+        return res.status(409).json({ error: "This company device is already enrolled — ask your administrator for a new QR code" });
+      }
+    }
+
     const result = await pool.query(
       `UPDATE devices
        SET imei = COALESCE($1, imei), model = $2, android_version = $3, fcm_token = $4,
-           status = 'online', last_seen = NOW()
+           status = 'online', last_seen = NOW(),
+           serial_number = COALESCE($6, serial_number), imei2 = COALESCE($7, imei2)
        WHERE device_uid = $5 RETURNING *`,
-      [cleanImei(imei), model, android_version, fcm_token, device_uid]
+      [cleanImei(imei), model, android_version, fcm_token, device_uid,
+       serial_number ? String(serial_number).trim().slice(0, 64) : null, cleanImei(imei2)]
     );
 
     const device = result.rows[0];
@@ -672,6 +712,12 @@ router.delete("/:device_uid", requireAuth, blockSuperAdmin, async (req, res) => 
     await pool.query("DELETE FROM device_policies WHERE device_id = $1", [device.id]);
     await pool.query("DELETE FROM device_apps WHERE device_id = $1", [device.id]);
     await pool.query("DELETE FROM commands WHERE device_id = $1", [device.id]);
+    // Its pre-approved company device becomes available again (QR dropdown).
+    // The trg_devices_release_pre_approved trigger does the same for any other delete path.
+    await pool.query(
+      "UPDATE pre_approved_devices SET status = 'available', enrolled_device_id = NULL, enrolled_at = NULL WHERE enrolled_device_id = $1",
+      [device.id]
+    );
     await pool.query("DELETE FROM devices WHERE id = $1", [device.id]);
 
     await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_removed", status: "success", req, details: device_uid });
