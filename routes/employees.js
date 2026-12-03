@@ -174,7 +174,7 @@ async function getEmployeeOrgId(employeeId) {
 
 // PATCH /api/employees/:id/set-password   (Admin only — employees don't
 // self-register or reset their own password from this project's UI)
-router.patch("/:id/set-password", requireAuth, blockSuperAdmin, async (req, res) => {
+router.patch("/:id/set-password", requireAuth, blockSuperAdmin, requireRole("OrganizationAdmin", "DepartmentManager"), async (req, res) => {
   try {
     const { id } = req.params;
     const { password } = req.body;
@@ -188,10 +188,24 @@ router.patch("/:id/set-password", requireAuth, blockSuperAdmin, async (req, res)
     }
 
     // A Department Manager also has a dashboard login (users table) — keep both passwords in sync.
-    const empRow = await pool.query("SELECT role, linked_user_id FROM employees WHERE id = $1", [id]);
+    const empRow = await pool.query("SELECT role, linked_user_id, department_id FROM employees WHERE id = $1", [id]);
+
+    // A Department Manager may only set passwords of regular Employees in their
+    // own department — never another manager's (that would hand them that
+    // manager's dashboard account) and never outside their department.
+    if (req.user.role === "DepartmentManager") {
+      const managedDeptId = await getManagedDepartmentId(pool, req.user.id);
+      const target = empRow.rows[0];
+      if (!managedDeptId || !target || String(target.department_id) !== String(managedDeptId)) {
+        return res.status(404).json({ error: "Employee not found" });
+      }
+      if (target.role !== "Employee") {
+        return res.status(403).json({ error: "Only the Organization Admin can set a Department Manager's password" });
+      }
+    }
     const linkedUserId = empRow.rows[0]?.role === "DepartmentManager" ? empRow.rows[0].linked_user_id : null;
     const passwordHash = await bcrypt.hash(password, 10);
-    await pool.query("UPDATE employees SET password_hash = $1 WHERE id = $2", [passwordHash, id]);
+    await pool.query("UPDATE employees SET password_hash = $1, failed_login_attempts = 0, locked_until = NULL WHERE id = $2", [passwordHash, id]);
     if (linkedUserId) await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [passwordHash, linkedUserId]);
 
     await logAudit({ userId: req.user.id, organizationId: orgId, action: "employee_password_set", status: "success", req, details: `employee #${id}` });
@@ -471,7 +485,7 @@ router.put("/:id", requireAuth, requireRole("OrganizationAdmin"), blockSuperAdmi
 });
 
 // PATCH /api/employees/:id/department   (SRS-006 FR-07 — transfer)
-router.patch("/:id/department", requireAuth, blockSuperAdmin, async (req, res) => {
+router.patch("/:id/department", requireAuth, blockSuperAdmin, requireRole("OrganizationAdmin"), async (req, res) => {
   try {
     const { id } = req.params;
     const { department_id } = req.body;

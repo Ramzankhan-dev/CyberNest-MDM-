@@ -28,8 +28,38 @@ const app = express();
 // identify each client by IP (without this it throws ERR_ERL_UNEXPECTED_X_FORWARDED_FOR).
 app.set("trust proxy", 1);
 
-app.use(cors());
-app.use(express.json());
+// CORS: only the dashboard's own origin(s) may call the API from a browser.
+// Set CORS_ORIGINS on Render to a comma-separated list, e.g.
+//   CORS_ORIGINS=https://cybernest-dashboard.onrender.com
+// Local Vite dev servers are always allowed. Requests without an Origin header
+// (the Android agent, curl, Postman, server-to-server) are not affected by CORS.
+const DEV_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173"];
+const allowedOrigins = new Set([
+  ...DEV_ORIGINS,
+  ...(process.env.CORS_ORIGINS || "").split(",").map((o) => o.trim().replace(/\/$/, "")).filter(Boolean),
+]);
+if (!process.env.CORS_ORIGINS) {
+  console.warn("[CORS] CORS_ORIGINS is not set — only local dev origins can use the API from a browser.");
+}
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+    return callback(null, false); // no CORS headers -> the browser blocks the response
+  },
+  exposedHeaders: ["X-Device-Token-Issued"],
+}));
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
+app.disable("x-powered-by");
+// Secrets/hashes stored in the database are never sent back in any API
+// response, even if a route returns a full row (SELECT *).
+const HIDDEN_FIELDS = new Set(["device_token_hash", "password_hash", "otp_hash", "refresh_token", "key_hash"]);
+app.set("json replacer", (key, value) => (HIDDEN_FIELDS.has(key) ? undefined : value));
+app.use(express.json({ limit: "2mb" }));
 
 // Health check — visit this URL to confirm the server is alive
 app.get("/", (req, res) => {
@@ -56,6 +86,12 @@ app.use("/api/manager-reports", managerReportRoutes);
 app.use("/api/email-verification", emailVerificationRoutes);
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+    // Deliver any scheduled notification that became due while the server was asleep.
+    notificationRoutes.processDueNotifications();
+  });
+}
+
+module.exports = app;

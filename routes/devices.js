@@ -10,6 +10,7 @@ const admin = require("../config/firebase");
 const { getDevicePolicies, mergePolicies, pushView, buildCommandsForPolicy, buildUnblockDiff, getEffectivePolicyByUid } = require("../utils/policyCommands");
 const { cleanImei } = require("../utils/imei");
 const { resolveImeiForDevice } = require("../utils/imeiDedupe");
+const { requireDevice, issueNewToken } = require("../middleware/deviceAuth");
 
 const router = express.Router();
 
@@ -27,10 +28,17 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
     // Devices" bucket) — it is not a real department id, so store null.
     const resolvedDepartmentId = (department_id && department_id !== "unassigned") ? department_id : null;
 
+    // The profile and department must belong to the admin's own organization.
+    if (resolvedDepartmentId) {
+      const d = await pool.query("SELECT 1 FROM departments WHERE id = $1 AND organization_id = $2", [resolvedDepartmentId, req.user.organization_id]);
+      if (d.rows.length === 0) return res.status(400).json({ error: "Department not found" });
+    }
+
     let expiryHours = 24;
     if (enrollment_profile_id) {
-      const profile = await pool.query("SELECT token_expiry_hours FROM enrollment_profiles WHERE id = $1", [enrollment_profile_id]);
-      if (profile.rows[0]) expiryHours = profile.rows[0].token_expiry_hours;
+      const profile = await pool.query("SELECT token_expiry_hours FROM enrollment_profiles WHERE id = $1 AND organization_id = $2", [enrollment_profile_id, req.user.organization_id]);
+      if (!profile.rows[0]) return res.status(400).json({ error: "Enrollment profile not found" });
+      expiryHours = profile.rows[0].token_expiry_hours;
     } else {
       // SRS-017: fall back to the organization's configured default QR expiry
       const orgSettings = await pool.query("SELECT default_qr_expiry_hours FROM organization_settings WHERE organization_id = $1", [req.user.organization_id]);
@@ -72,6 +80,13 @@ router.post("/confirm", async (req, res) => {
       await logAudit({ action: "device_enrollment_confirm", status: "failed", req, details: `${device_uid} — token expired` });
       return res.status(410).json({ error: "Enrollment token has expired" });
     }
+    // An enrollment code can only be used once. Re-using it (e.g. from another
+    // phone that saw the QR code) would take over the device's identity and
+    // FCM token, so it is refused once the device has its device token.
+    if (pendingDevice.device_token_hash) {
+      await logAudit({ organizationId: pendingDevice.organization_id, action: "device_enrollment_confirm", status: "failed", req, details: `${device_uid} — already enrolled` });
+      return res.status(409).json({ error: "This enrollment code has already been used" });
+    }
 
     const result = await pool.query(
       `UPDATE devices
@@ -82,6 +97,9 @@ router.post("/confirm", async (req, res) => {
     );
 
     const device = result.rows[0];
+    // The device's own secret — returned once, in the body and in the
+    // X-Device-Token-Issued header. Only its hash is stored.
+    const deviceToken = await issueNewToken(device.id, res);
     await logAudit({ organizationId: device.organization_id, action: "device_enrollment_confirm", status: "success", req, details: device_uid });
 
     // FR-09/FR-10 + BR-05: apply the enrollment profile's default policy
@@ -117,7 +135,8 @@ router.post("/confirm", async (req, res) => {
       }
     }
 
-    res.json({ message: "Device enrolled successfully", device });
+    const { device_token_hash, ...safeDevice } = device;
+    res.json({ message: "Device enrolled successfully", device: safeDevice, device_token: deviceToken });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -273,7 +292,7 @@ async function repushAssignedPolicies(device) {
 
 // PATCH /api/devices/:device_uid/heartbeat   (Called periodically by the agent app)
 // Keeps last_seen, battery, and status fresh so the dashboard shows live data.
-router.patch("/:device_uid/heartbeat", async (req, res) => {
+router.patch("/:device_uid/heartbeat", requireDevice, async (req, res) => {
   try {
     const { device_uid } = req.params;
     const {
@@ -338,7 +357,8 @@ router.patch("/:device_uid/heartbeat", async (req, res) => {
       [battery_level, fcm_token, manufacturer, device_identifier, imeiToStore, ram_gb, storage_total_gb, storage_used_gb, network_info, is_rooted, device.id]
     );
 
-    res.json({ message: "Heartbeat received", device: result.rows[0], ...(imeiNotice ? { imei_conflict: imeiNotice } : {}) });
+    const { device_token_hash, ...safeDevice } = result.rows[0];
+    res.json({ message: "Heartbeat received", device: safeDevice, ...(imeiNotice ? { imei_conflict: imeiNotice } : {}) });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -348,7 +368,7 @@ router.patch("/:device_uid/heartbeat", async (req, res) => {
 // GET /api/devices/:device_uid/current-policy   (Called by the Android agent)
 // Returns the most recently assigned policy's flags, so the device can
 // re-apply everything when it receives a "refresh_policy" command.
-router.get("/:device_uid/current-policy", async (req, res) => {
+router.get("/:device_uid/current-policy", requireDevice, async (req, res) => {
   try {
     const { device_uid } = req.params;
     // Merged result of ALL policies assigned to the device (not just the latest).
@@ -395,7 +415,7 @@ router.get("/:device_uid/policy-history", requireAuth, async (req, res) => {
 // Body: { apps: [{ package_name, app_name }, ...] }
 // Device reports its installed apps here whenever it receives a
 // "list_apps" command. We upsert so re-runs just refresh the list.
-router.post("/:device_uid/apps", async (req, res) => {
+router.post("/:device_uid/apps", requireDevice, async (req, res) => {
   try {
     const { device_uid } = req.params;
     const { apps } = req.body;
@@ -461,7 +481,7 @@ router.get("/:device_uid/apps", requireAuth, async (req, res) => {
 // DELETE /api/devices/:device_uid/apps/:package_name   (Called by the Android agent)
 // Sent after an app was uninstalled from the device, so it stops showing as
 // installed and can be installed again later.
-router.delete("/:device_uid/apps/:package_name", async (req, res) => {
+router.delete("/:device_uid/apps/:package_name", requireDevice, async (req, res) => {
   try {
     const { device_uid, package_name } = req.params;
     const deviceResult = await pool.query("SELECT id, organization_id FROM devices WHERE device_uid = $1", [device_uid]);
@@ -486,10 +506,11 @@ router.delete("/:device_uid/apps/:package_name", async (req, res) => {
 // Upserts rather than plain UPDATE — an admin can block an app from the
 // catalog before the device has ever reported it via list_apps, and a
 // plain UPDATE would silently affect 0 rows in that case.
-router.patch("/:device_uid/apps/:package_name/status", async (req, res) => {
+router.patch("/:device_uid/apps/:package_name/status", requireDevice, async (req, res) => {
   try {
     const { device_uid, package_name } = req.params;
     const { status } = req.body;
+    if (!["allowed", "blocked"].includes(status)) return res.status(400).json({ error: "status must be allowed or blocked" });
 
     const deviceResult = await pool.query("SELECT id FROM devices WHERE device_uid = $1", [device_uid]);
     const device = deviceResult.rows[0];

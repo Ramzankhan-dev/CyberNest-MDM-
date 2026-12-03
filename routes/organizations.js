@@ -15,9 +15,8 @@ function isValidEmail(email) {
   return typeof email === "string" &&
     /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/.test(email.trim());
 }
-function isValidPassword(password) {
-  return typeof password === "string" && /^(?=.*[A-Za-z])(?=.*\d).{8,}$/.test(password);
-}
+const { passwordRuleError } = require("../utils/passwordRules");
+const requireRole = require("../middleware/roles");
 
 // ===================== SUPER ADMIN: manage ALL organizations =====================
 
@@ -99,9 +98,8 @@ router.post("/", requireAuth, requireSuperAdmin, async (req, res) => {
     if (wantsAdmin) {
       if (!admin_name || !admin_name.trim()) return res.status(400).json({ error: "Admin name is required" });
       if (!admin_password) return res.status(400).json({ error: "Admin password is required" });
-      if (!isValidPassword(admin_password)) {
-        return res.status(400).json({ error: "Password must be at least 8 characters and contain both letters and numbers" });
-      }
+      const ruleError = passwordRuleError(admin_password);
+      if (ruleError) return res.status(400).json({ error: ruleError });
       if (admin_confirm_password !== undefined && admin_confirm_password !== admin_password) {
         return res.status(400).json({ error: "Passwords do not match" });
       }
@@ -341,8 +339,8 @@ router.get("/me", requireAuth, async (req, res) => {
   }
 });
 
-// PATCH /api/organizations/me   (Any admin) — rename own organization
-router.patch("/me", requireAuth, async (req, res) => {
+// PATCH /api/organizations/me   (Organization Admin only) — rename own organization
+router.patch("/me", requireAuth, requireRole("OrganizationAdmin"), async (req, res) => {
   try {
     const { name } = req.body;
     if (!name || !name.trim()) {

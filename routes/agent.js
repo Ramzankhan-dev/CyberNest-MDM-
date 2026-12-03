@@ -6,7 +6,15 @@ const { getEffectivePolicyByUid } = require("../utils/policyCommands");
 
 const applicationsRouter = require("./applications");
 
+const { requireDevice } = require("../middleware/deviceAuth");
+
 const router = express.Router();
+
+// Every agent endpoint needs the calling device to prove who it is with its
+// device token (X-Device-Token header) — knowing a device_uid is not enough.
+// See middleware/deviceAuth.js for how devices enrolled before this change
+// receive their token.
+router.use(requireDevice);
 
 // This file holds agent-facing endpoints (no dashboard login — the
 // Android agent authenticates itself by device_uid, same pattern as

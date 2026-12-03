@@ -12,6 +12,28 @@ const {
 
 const router = express.Router();
 
+// Loads the policy named by :id and makes sure it belongs to the caller's
+// organization (the Super Admin may read any). Without this, a user of one
+// organization could edit/delete/assign another organization's policy by id.
+async function ownPolicy(req, res, next) {
+  try {
+    const result = await pool.query("SELECT * FROM policies WHERE id = $1", [req.params.id]);
+    const policy = result.rows[0];
+    if (!policy || (!req.user.is_super_admin && String(policy.organization_id) !== String(req.user.organization_id))) {
+      return res.status(404).json({ error: "Policy not found" });
+    }
+    req.policy = policy;
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+}
+
+// Creating/editing/deleting policies is an Organization Admin action;
+// Department Managers may only assign existing policies to their own department.
+const orgAdminOnly = requireRole("OrganizationAdmin");
+
 const POLICY_FIELDS = [
   "camera_blocked", "bluetooth_blocked", "wifi_restricted", "usb_transfer_blocked",
   "screenshot_blocked", "usb_debugging_blocked", "mobile_hotspot_blocked",
@@ -130,7 +152,7 @@ router.get("/", requireAuth, async (req, res) => {
 });
 
 // GET /api/policies/:id/versions   (SRS-009 FR-09)
-router.get("/:id/versions", requireAuth, async (req, res) => {
+router.get("/:id/versions", requireAuth, ownPolicy, async (req, res) => {
   try {
     const { id } = req.params;
     const result = await pool.query("SELECT * FROM policy_versions WHERE policy_id = $1 ORDER BY version DESC", [id]);
@@ -142,7 +164,7 @@ router.get("/:id/versions", requireAuth, async (req, res) => {
 });
 
 // PUT /api/policies/:id   (SRS-009) — BR-03: updates create a new version
-router.put("/:id", requireAuth, blockSuperAdmin, async (req, res) => {
+router.put("/:id", requireAuth, blockSuperAdmin, orgAdminOnly, ownPolicy, async (req, res) => {
   try {
     const { id } = req.params;
     const existing = await pool.query("SELECT * FROM policies WHERE id = $1", [id]);
@@ -185,7 +207,7 @@ router.put("/:id", requireAuth, blockSuperAdmin, async (req, res) => {
 });
 
 // POST /api/policies/:id/duplicate   (SRS-009 FR-03)
-router.post("/:id/duplicate", requireAuth, blockSuperAdmin, async (req, res) => {
+router.post("/:id/duplicate", requireAuth, blockSuperAdmin, orgAdminOnly, ownPolicy, async (req, res) => {
   try {
     const { id } = req.params;
     const existing = await pool.query("SELECT * FROM policies WHERE id = $1", [id]);
@@ -219,7 +241,7 @@ router.post("/:id/duplicate", requireAuth, blockSuperAdmin, async (req, res) => 
 });
 
 // PATCH /api/policies/:id/status   (SRS-009 FR-08)
-router.patch("/:id/status", requireAuth, blockSuperAdmin, async (req, res) => {
+router.patch("/:id/status", requireAuth, blockSuperAdmin, orgAdminOnly, ownPolicy, async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
@@ -273,7 +295,7 @@ router.patch("/:id/status", requireAuth, blockSuperAdmin, async (req, res) => {
 // DELETE /api/policies/:id/unassign   (removes this policy's device assignments)
 // Genuinely reverses the policy on each device — sends the matching
 // unblock_* commands — then clears the assignment record.
-router.delete("/:id/unassign", requireAuth, blockSuperAdmin, async (req, res) => {
+router.delete("/:id/unassign", requireAuth, blockSuperAdmin, orgAdminOnly, ownPolicy, async (req, res) => {
   try {
     const { id } = req.params;
     const policyResult = await pool.query("SELECT * FROM policies WHERE id = $1", [id]);
@@ -313,7 +335,7 @@ router.delete("/:id/unassign", requireAuth, blockSuperAdmin, async (req, res) =>
 });
 
 // DELETE /api/policies/:id   (SRS-009 BR-05)
-router.delete("/:id", requireAuth, blockSuperAdmin, async (req, res) => {
+router.delete("/:id", requireAuth, blockSuperAdmin, orgAdminOnly, ownPolicy, async (req, res) => {
   try {
     const { id } = req.params;
     const assigned = await pool.query("SELECT COUNT(*) FROM device_policies WHERE policy_id = $1", [id]);
@@ -362,7 +384,7 @@ async function sendCommandToDevice(device, commandType, issuedBy, extra = {}) {
 }
 
 // POST /api/policies/:id/assign   (SRS-009 FR-04) — assign to one device
-router.post("/:id/assign", requireAuth, requireRole("OrganizationAdmin", "DepartmentManager"), async (req, res) => {
+router.post("/:id/assign", requireAuth, requireRole("OrganizationAdmin", "DepartmentManager"), ownPolicy, async (req, res) => {
   try {
     const { id } = req.params;
     const { device_uid } = req.body;
@@ -416,7 +438,7 @@ router.post("/:id/assign", requireAuth, requireRole("OrganizationAdmin", "Depart
 
 // POST /api/policies/:id/assign-department   (SRS-009 FR-04) — assign to every
 // device currently held by employees in a department
-router.post("/:id/assign-department", requireAuth, requireRole("OrganizationAdmin", "DepartmentManager"), async (req, res) => {
+router.post("/:id/assign-department", requireAuth, requireRole("OrganizationAdmin", "DepartmentManager"), ownPolicy, async (req, res) => {
   try {
     const { id } = req.params;
     const { department_id } = req.body;
@@ -428,6 +450,8 @@ router.post("/:id/assign-department", requireAuth, requireRole("OrganizationAdmi
         return res.status(403).json({ error: "You can only manage your own department" });
       }
     }
+    const deptCheck = await pool.query("SELECT 1 FROM departments WHERE id = $1 AND organization_id = $2", [department_id, req.user.organization_id]);
+    if (deptCheck.rows.length === 0) return res.status(404).json({ error: "Department not found" });
 
     const policyResult = await pool.query("SELECT * FROM policies WHERE id = $1", [id]);
     const policy = policyResult.rows[0];

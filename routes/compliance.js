@@ -2,6 +2,7 @@ const express = require("express");
 const pool = require("../config/db");
 const admin = require("../config/firebase");
 const requireAuth = require("../middleware/auth");
+const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId } = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
 const computeStatus = require("../utils/computeCompliance");
@@ -163,15 +164,27 @@ router.get("/summary", requireAuth, async (req, res) => {
 });
 
 // POST /api/compliance/sync   (SRS-011 FR-06) — force re-sync a device's policy
-router.post("/sync", requireAuth, async (req, res) => {
+router.post("/sync", requireAuth, requireRole("OrganizationAdmin", "DepartmentManager"), async (req, res) => {
   try {
     const { device_uid } = req.body;
     if (!device_uid) return res.status(400).json({ error: "device_uid is required" });
 
-    const orgId = req.user.is_super_admin ? req.body.organization_id || req.user.organization_id : req.user.organization_id;
-    const deviceResult = await pool.query("SELECT * FROM devices WHERE device_uid = $1 AND organization_id = $2", [device_uid, orgId]);
+    const orgId = req.user.organization_id;
+    const deviceResult = await pool.query(
+      `SELECT dv.*, COALESCE(dv.department_id, e.department_id) AS effective_department_id, e.role AS employee_role
+       FROM devices dv LEFT JOIN employees e ON e.device_id = dv.id
+       WHERE dv.device_uid = $1 AND dv.organization_id = $2`,
+      [device_uid, orgId]
+    );
     const device = deviceResult.rows[0];
     if (!device) return res.status(404).json({ error: "Selected device does not exist" });
+    // A Department Manager can only sync devices of their own department (not a manager's device).
+    if (req.user.role === "DepartmentManager") {
+      const managedDeptId = await getManagedDepartmentId(pool, req.user.id);
+      if (!managedDeptId || String(device.effective_department_id) !== String(managedDeptId) || device.employee_role === "DepartmentManager") {
+        return res.status(404).json({ error: "Selected device does not exist" });
+      }
+    }
     if (!device.fcm_token) return res.status(400).json({ error: "Sync will occur later — device is currently offline" });
 
     const commandLog = await pool.query(

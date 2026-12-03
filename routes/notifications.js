@@ -2,7 +2,10 @@ const express = require("express");
 const pool = require("../config/db");
 const admin = require("../config/firebase");
 const requireAuth = require("../middleware/auth");
+const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId } = require("../middleware/roles");
+
+const canSend = requireRole("OrganizationAdmin", "DepartmentManager");
 const logAudit = require("../utils/auditLog");
 
 const router = express.Router();
@@ -107,24 +110,40 @@ async function deliverNotification(notificationId) {
   );
 }
 
-// A lightweight in-process scheduler — checks every 30s for scheduled
-// notifications whose time has come, and delivers them. Good enough for
-// an FYP-scale deployment; a production system would use a real job queue.
-setInterval(async () => {
+// A lightweight in-process scheduler — delivers scheduled notifications whose
+// time has come. Rows are claimed atomically (scheduled -> sending) so the same
+// notification is never delivered twice, even if two checks overlap.
+//
+// Render's free tier puts the server to sleep when there is no traffic, so a
+// notification can't go out while the server is asleep. processDueNotifications()
+// therefore also runs right after start-up (server.js), which delivers anything
+// that became due during the sleep. To keep the server awake, point a free
+// uptime pinger (e.g. cron-job.org / UptimeRobot) at GET / every 10 minutes.
+async function processDueNotifications() {
   try {
     const due = await pool.query(
-      "SELECT id FROM notifications WHERE status = 'scheduled' AND scheduled_at <= NOW()"
+      `UPDATE notifications SET status = 'sending'
+       WHERE status = 'scheduled' AND scheduled_at <= NOW()
+       RETURNING id`
     );
     for (const row of due.rows) {
-      await deliverNotification(row.id);
+      try {
+        await deliverNotification(row.id);
+      } catch (err) {
+        console.error(`Scheduled notification ${row.id} failed:`, err.message);
+        await pool.query("UPDATE notifications SET status = 'failed' WHERE id = $1 AND status = 'sending'", [row.id]).catch(() => {});
+      }
     }
   } catch (err) {
     console.error("Scheduled notification check failed:", err.message);
   }
-}, 30000);
+}
+
+const schedulerTimer = setInterval(processDueNotifications, 30000);
+if (schedulerTimer.unref) schedulerTimer.unref();
 
 // POST /api/notifications/send   (SRS-014 FR-01/02/03) — send immediately
-router.post("/send", requireAuth, async (req, res) => {
+router.post("/send", requireAuth, canSend, async (req, res) => {
   try {
     const { title, message, notification_type, priority } = req.body;
     const target = { target_device_uid: req.body.target_device_uid || null, target_department_id: req.body.target_department_id || null };
@@ -155,7 +174,7 @@ router.post("/send", requireAuth, async (req, res) => {
 });
 
 // POST /api/notifications/schedule   (SRS-014 FR-04)
-router.post("/schedule", requireAuth, async (req, res) => {
+router.post("/schedule", requireAuth, canSend, async (req, res) => {
   try {
     const { title, message, notification_type, priority, scheduled_at } = req.body;
     const target = { target_device_uid: req.body.target_device_uid || null, target_department_id: req.body.target_department_id || null };
@@ -182,12 +201,15 @@ router.post("/schedule", requireAuth, async (req, res) => {
 });
 
 // PATCH /api/notifications/:id/cancel   (SRS-014 FR-07, BR-03)
-router.patch("/:id/cancel", requireAuth, async (req, res) => {
+router.patch("/:id/cancel", requireAuth, canSend, async (req, res) => {
   try {
     const { id } = req.params;
+    // A Department Manager can only cancel notifications they scheduled themselves.
+    const ownOnly = req.user.role === "DepartmentManager";
     const result = await pool.query(
-      "UPDATE notifications SET status = 'cancelled' WHERE id = $1 AND organization_id = $2 AND status = 'scheduled' RETURNING *",
-      [id, req.user.organization_id]
+      `UPDATE notifications SET status = 'cancelled'
+       WHERE id = $1 AND organization_id = $2 AND status = 'scheduled'${ownOnly ? " AND sent_by = $3" : ""} RETURNING *`,
+      ownOnly ? [id, req.user.organization_id, req.user.id] : [id, req.user.organization_id]
     );
     if (result.rows.length === 0) return res.status(409).json({ error: "Only scheduled notifications that haven't been sent yet can be cancelled" });
 
@@ -200,11 +222,15 @@ router.patch("/:id/cancel", requireAuth, async (req, res) => {
 });
 
 // POST /api/notifications/:id/resend   (SRS-014 table action — Resend)
-router.post("/:id/resend", requireAuth, async (req, res) => {
+router.post("/:id/resend", requireAuth, canSend, async (req, res) => {
   try {
     const { id } = req.params;
     const existing = await pool.query("SELECT * FROM notifications WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
     if (existing.rows.length === 0) return res.status(404).json({ error: "Notification not found" });
+    // A Department Manager can only resend notifications they sent themselves.
+    if (req.user.role === "DepartmentManager" && String(existing.rows[0].sent_by) !== String(req.user.id)) {
+      return res.status(404).json({ error: "Notification not found" });
+    }
 
     await deliverNotification(id);
     const final = await pool.query("SELECT * FROM notifications WHERE id = $1", [id]);
@@ -335,3 +361,4 @@ router.get("/requests", requireAuth, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.processDueNotifications = processDueNotifications;

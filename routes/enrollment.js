@@ -1,17 +1,28 @@
 const express = require("express");
 const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
+const requireRole = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
 
 const router = express.Router();
 
 // POST /api/enrollment/profiles   (SRS-013 FR-01)
-router.post("/profiles", requireAuth, async (req, res) => {
+router.post("/profiles", requireAuth, requireRole("OrganizationAdmin"), async (req, res) => {
   try {
     const { name, default_policy_id, default_department_id, token_expiry_hours, organization_id, require_employee_login } = req.body;
     const orgId = req.user.is_super_admin ? (organization_id || req.user.organization_id) : req.user.organization_id;
 
     if (!name || !name.trim()) return res.status(400).json({ error: "Profile name is required" });
+
+    // The default policy / department must belong to the same organization.
+    if (default_policy_id) {
+      const p = await pool.query("SELECT 1 FROM policies WHERE id = $1 AND organization_id = $2", [default_policy_id, orgId]);
+      if (p.rows.length === 0) return res.status(400).json({ error: "Default policy not found" });
+    }
+    if (default_department_id) {
+      const d = await pool.query("SELECT 1 FROM departments WHERE id = $1 AND organization_id = $2", [default_department_id, orgId]);
+      if (d.rows.length === 0) return res.status(400).json({ error: "Default department not found" });
+    }
 
     const result = await pool.query(
       `INSERT INTO enrollment_profiles (organization_id, name, default_policy_id, default_department_id, token_expiry_hours, require_employee_login)
@@ -49,12 +60,16 @@ router.get("/profiles", requireAuth, async (req, res) => {
 });
 
 // DELETE /api/enrollment/profiles/:id
-router.delete("/profiles/:id", requireAuth, async (req, res) => {
+router.delete("/profiles/:id", requireAuth, requireRole("OrganizationAdmin"), async (req, res) => {
   try {
     const { id } = req.params;
-    await pool.query("UPDATE devices SET enrollment_profile_id = NULL WHERE enrollment_profile_id = $1", [id]);
-    const result = await pool.query("DELETE FROM enrollment_profiles WHERE id = $1 RETURNING *", [id]);
-    if (result.rows.length === 0) return res.status(404).json({ error: "Profile not found" });
+    // Only a profile of the admin's own organization can be deleted.
+    const owned = await pool.query("SELECT id, name FROM enrollment_profiles WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
+    if (owned.rows.length === 0) return res.status(404).json({ error: "Profile not found" });
+
+    await pool.query("UPDATE devices SET enrollment_profile_id = NULL WHERE enrollment_profile_id = $1 AND organization_id = $2", [id, req.user.organization_id]);
+    await pool.query("DELETE FROM enrollment_profiles WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
+    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "enrollment_profile_deleted", status: "success", req, details: owned.rows[0].name });
     res.json({ message: "Enrollment profile deleted" });
   } catch (err) {
     console.error(err);

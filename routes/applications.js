@@ -5,6 +5,11 @@ const multer = require("multer");
 const pool = require("../config/db");
 const admin = require("../config/firebase");
 const requireAuth = require("../middleware/auth");
+const requireRole = require("../middleware/roles");
+
+// Every change to the application catalog is an Organization Admin action
+// (Department Managers and the Super Admin can only view).
+const orgAdminOnly = requireRole("OrganizationAdmin");
 const logAudit = require("../utils/auditLog");
 const { readApkInfo } = require("../utils/apkInfo");
 
@@ -30,7 +35,7 @@ function isValidPackage(pkg) {
 // POST /api/applications   (multipart: apk file + name, package_name?, version?, category, install_type)
 // One flow for adding an application: the APK is required, its real package
 // name is read from the APK manifest, and the record + APK are saved together.
-router.post("/", requireAuth, upload.single("apk"), async (req, res) => {
+router.post("/", requireAuth, orgAdminOnly, upload.single("apk"), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: "APK file is required" });
 
@@ -39,9 +44,9 @@ router.post("/", requireAuth, upload.single("apk"), async (req, res) => {
     if (install_type && !INSTALL_TYPES.includes(install_type)) { removeTempFile(req.file); return res.status(400).json({ error: "Install type must be Required, Optional or Locked" }); }
     const orgId = req.user.is_super_admin ? (organization_id || req.user.organization_id) : req.user.organization_id;
 
-    if (!name || !name.trim()) return res.status(400).json({ error: "Application name is required" });
+    if (!name || !name.trim()) { removeTempFile(req.file); return res.status(400).json({ error: "Application name is required" }); }
     const entered = (package_name || "").trim();
-    if (entered && !isValidPackage(entered)) return res.status(400).json({ error: "Package name is invalid" });
+    if (entered && !isValidPackage(entered)) { removeTempFile(req.file); return res.status(400).json({ error: "Package name is invalid" }); }
 
     let info;
     try {
@@ -193,16 +198,16 @@ router.get("/stats", requireAuth, async (req, res) => {
 });
 
 // PUT /api/applications/:id   (multipart, optional apk — attaches / replaces the APK)
-router.put("/:id", requireAuth, upload.single("apk"), async (req, res) => {
+router.put("/:id", requireAuth, orgAdminOnly, upload.single("apk"), async (req, res) => {
   try {
     const { id } = req.params;
     const { name, version, category, install_type } = req.body;
     if (category && !CATEGORIES.includes(category)) { removeTempFile(req.file); return res.status(400).json({ error: "Category must be Enterprise or Public" }); }
     if (install_type && !INSTALL_TYPES.includes(install_type)) { removeTempFile(req.file); return res.status(400).json({ error: "Install type must be Required, Optional or Locked" }); }
 
-    const existing = await pool.query("SELECT * FROM applications WHERE id = $1", [id]);
+    const existing = await pool.query("SELECT * FROM applications WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
     const current = existing.rows[0];
-    if (!current) return res.status(404).json({ error: "Application not found" });
+    if (!current) { removeTempFile(req.file); return res.status(404).json({ error: "Application not found" }); }
 
     let info = null;
     let corrected = null;
@@ -399,7 +404,7 @@ async function resolveTargetDevices(orgId, { device_uids, device_uid, department
 //  - Any other app gets its APK pushed (silent install) to each target device
 //    that doesn't have it yet. A department resolves to every device whose
 //    employee belongs to that department.
-router.post("/:id/assign", requireAuth, async (req, res) => {
+router.post("/:id/assign", requireAuth, orgAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
     const appResult = await pool.query("SELECT * FROM applications WHERE id = $1", [id]);
@@ -478,7 +483,7 @@ router.get("/:id/assignments", requireAuth, async (req, res) => {
 // POST /api/applications/:id/unassign   (body: { device_uids?, department_ids? })
 // Removes the assignment records for the chosen devices / departments, so the
 // ASSIGNED count drops. The app itself is not uninstalled from the phones.
-router.post("/:id/unassign", requireAuth, async (req, res) => {
+router.post("/:id/unassign", requireAuth, orgAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
     const appResult = await pool.query("SELECT * FROM applications WHERE id = $1", [id]);
@@ -512,10 +517,10 @@ router.post("/:id/unassign", requireAuth, async (req, res) => {
 
 // PATCH /api/applications/:id/block   (SRS-012 FR-04)
 // Marks the app Blocked and hides it on every device that has it installed.
-router.patch("/:id/block", requireAuth, async (req, res) => {
+router.patch("/:id/block", requireAuth, orgAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
-    const appResult = await pool.query("UPDATE applications SET status = 'blocked', updated_at = NOW() WHERE id = $1 RETURNING *", [id]);
+    const appResult = await pool.query("UPDATE applications SET status = 'blocked', updated_at = NOW() WHERE id = $1 AND organization_id = $2 RETURNING *", [id, req.user.organization_id]);
     const app = appResult.rows[0];
     if (!app) return res.status(404).json({ error: "Application not found" });
 
@@ -534,10 +539,10 @@ router.patch("/:id/block", requireAuth, async (req, res) => {
 });
 
 // PATCH /api/applications/:id/allow   (SRS-012 FR-05) — unhides it again everywhere
-router.patch("/:id/allow", requireAuth, async (req, res) => {
+router.patch("/:id/allow", requireAuth, orgAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
-    const appResult = await pool.query("UPDATE applications SET status = 'active', updated_at = NOW() WHERE id = $1 RETURNING *", [id]);
+    const appResult = await pool.query("UPDATE applications SET status = 'active', updated_at = NOW() WHERE id = $1 AND organization_id = $2 RETURNING *", [id, req.user.organization_id]);
     const app = appResult.rows[0];
     if (!app) return res.status(404).json({ error: "Application not found" });
 
@@ -558,11 +563,11 @@ router.patch("/:id/allow", requireAuth, async (req, res) => {
 // DELETE /api/applications/:id
 // First sends an uninstall command to every device that has the app installed,
 // then removes the application record and its stored APK.
-router.delete("/:id", requireAuth, async (req, res) => {
+router.delete("/:id", requireAuth, orgAdminOnly, async (req, res) => {
   const client = await pool.connect();
   try {
     const { id } = req.params;
-    const existing = await client.query("SELECT * FROM applications WHERE id = $1", [id]);
+    const existing = await client.query("SELECT * FROM applications WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
     if (existing.rows.length === 0) return res.status(404).json({ error: "Application not found" });
     const app = existing.rows[0];
 
@@ -614,7 +619,7 @@ router.delete("/:id", requireAuth, async (req, res) => {
 // (agent-facing, in routes/agent.js) and installs it silently via
 // PackageInstaller, which Device Owner apps can do without a user
 // confirmation dialog.
-router.post("/:id/install", requireAuth, async (req, res) => {
+router.post("/:id/install", requireAuth, orgAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
     const { device_uid } = req.body;

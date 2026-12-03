@@ -8,6 +8,9 @@ const requireAuth = require("../middleware/auth");
 const logAudit = require("../utils/auditLog");
 const { assignDeviceToLoggedInEmployee, AssignmentError } = require("../utils/deviceAssignment");
 const { sendOtpEmail } = require("../config/mailer");
+const { passwordRuleError } = require("../utils/passwordRules");
+const { generateOtp, debugLogOtp } = require("../utils/otp");
+const { resolveDevice } = require("../middleware/deviceAuth");
 
 const router = express.Router();
 
@@ -23,46 +26,59 @@ const loginRateLimiter = rateLimit({
   message: { error: "Too many login attempts from this network. Please try again later." },
 });
 
-function passwordMeetsComplexity(password) {
-  return /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[\W_]).{8,}$/.test(password);
+// Used when no account matches, so a wrong email takes about as long as a
+// wrong password (no timing hint about which emails are registered).
+const DUMMY_HASH = bcrypt.hashSync("cybernest-dummy-password", 10);
+
+// Signs a dashboard access token. Used by both /login and /refresh so the
+// two always carry the same claims and the same lifetime.
+function signUserToken(user, sessionTimeoutMinutes) {
+  return jwt.sign(
+    {
+      id: user.id,
+      email: user.email,
+      role: user.role_name || user.role,
+      organization_id: user.organization_id,
+      is_super_admin: !!user.is_super_admin,
+    },
+    process.env.JWT_SECRET,
+    { expiresIn: `${sessionTimeoutMinutes || 1440}m` }
+  );
 }
 
-// ===================== REGISTER =====================
-router.post("/register", async (req, res) => {
-  try {
-    const { name, email, password, organization_name } = req.body;
-    if (!name || !email || !password || !organization_name) {
-      return res.status(400).json({ error: "name, email, password and organization_name are required" });
-    }
-
-    const existing = await pool.query("SELECT id FROM users WHERE email = $1", [email]);
-    if (existing.rows.length > 0) {
-      return res.status(409).json({ error: "Email already registered" });
-    }
-
-    const orgResult = await pool.query(
-      "INSERT INTO organizations (name) VALUES ($1) RETURNING id",
-      [organization_name]
-    );
-    const organizationId = orgResult.rows[0].id;
-
-    const roleResult = await pool.query("SELECT id FROM roles WHERE name = 'OrganizationAdmin'");
-    const roleId = roleResult.rows[0]?.id || null;
-
-    const password_hash = await bcrypt.hash(password, 10);
-    const result = await pool.query(
-      `INSERT INTO users (name, email, password_hash, organization_id, role, role_id, status)
-       VALUES ($1, $2, $3, $4, 'super_admin', $5, 'active')
-       RETURNING id, name, email, organization_id`,
-      [name, email, password_hash, organizationId, roleId]
-    );
-
-    res.status(201).json({ message: "Admin and organization created", user: result.rows[0] });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Server error" });
+async function getOrgSecuritySettings(organizationId) {
+  let settings = { max_failed_login_attempts: MAX_FAILED_ATTEMPTS, lockout_duration_minutes: LOCK_DURATION_MINUTES, session_timeout_minutes: 1440 };
+  if (organizationId) {
+    const r = await pool.query("SELECT * FROM organization_settings WHERE organization_id = $1", [organizationId]);
+    if (r.rows[0]) settings = { ...settings, ...r.rows[0] };
   }
-});
+  return settings;
+}
+
+// Account-state checks shared by /login and /refresh. Returns
+// { status, error, details } when the account may not sign in, else null.
+async function accountBlockReason(user) {
+  if (user.status === "suspended") {
+    return { status: 403, error: "Your account has been disabled. Contact your administrator.", details: "Account suspended" };
+  }
+  if (!user.is_super_admin && user.organization_id && (!user.org_status || user.org_status === "inactive")) {
+    return { status: 403, error: "This organization has been deleted. Dashboard access is no longer available.", details: "Organization deleted" };
+  }
+  if (!user.is_super_admin && user.org_status === "suspended") {
+    return { status: 403, error: "Your organization has been suspended. Contact CyberNest support.", details: "Organization suspended" };
+  }
+  if (user.role_name === "DepartmentManager") {
+    const dept = await pool.query("SELECT status FROM departments WHERE manager_id = $1", [user.id]);
+    if (dept.rows[0] && dept.rows[0].status !== "active") {
+      return { status: 403, error: "This department is disabled. Contact your Organization Admin.", details: "Department disabled" };
+    }
+  }
+  return null;
+}
+
+// NOTE: the old public POST /api/auth/register route was removed — it let
+// anyone on the internet create an organization + admin account. New
+// organizations are created only by the Super Admin (POST /api/organizations).
 
 // ===================== LOGIN (SRS-001) =====================
 router.post("/login", loginRateLimiter, async (req, res) => {
@@ -72,7 +88,7 @@ router.post("/login", loginRateLimiter, async (req, res) => {
     if (!email || !password) {
       return res.status(400).json({ error: "Email and password are required" });
     }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ error: "Enter a valid email address" });
     }
 
@@ -86,79 +102,52 @@ router.post("/login", loginRateLimiter, async (req, res) => {
     const user = result.rows[0];
 
     if (!user) {
+      await bcrypt.compare(String(password), DUMMY_HASH); // same timing as a wrong password
       await logAudit({ action: "login_failed", status: "failure", req, details: `No account for ${email}` });
       return res.status(401).json({ error: "Invalid email or password" });
-    }
-
-    // The Login screen's role dropdown is a UX convenience (routes the
-    // person to the right portal view) — it is NOT the source of
-    // truth for authorization. The account's own role_name (set by an
-    // Organization Admin, or is_super_admin for platform owners) is
-    // what's actually trusted; a mismatched selection is rejected
-    // outright rather than silently using either value.
-    if (selected_role && user.role_name !== selected_role) {
-      await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: `Role mismatch: selected ${selected_role}, account is ${user.role_name}` });
-      return res.status(401).json({ error: `This account is not a ${selected_role.replace(/([A-Z])/g, " $1").trim()}` });
-    }
-
-    if (user.status === "suspended") {
-      await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: "Account suspended" });
-      return res.status(403).json({ error: "Your account has been disabled. Contact your administrator." });
-    }
-
-    // FR-07 (SRS-004): a suspended organization blocks its admins from logging in
-    if (!user.is_super_admin && user.org_status === "inactive") {
-      await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: "Organization deleted" });
-      return res.status(403).json({ error: "This organization has been deleted. Dashboard access is no longer available." });
-    }
-
-    if (!user.is_super_admin && user.org_status === "suspended") {
-      await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: "Organization suspended" });
-      return res.status(403).json({ error: "Your organization has been suspended. Contact CyberNest support." });
-    }
-
-    // A Department Manager cannot log in while the department they manage is disabled.
-    if (user.role_name === "DepartmentManager") {
-      const dept = await pool.query("SELECT status FROM departments WHERE manager_id = $1", [user.id]);
-      if (dept.rows[0] && dept.rows[0].status !== "active") {
-        await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: "Department disabled" });
-        return res.status(403).json({ error: "This department is disabled. Contact your Organization Admin." });
-      }
     }
 
     if (user.locked_until && new Date(user.locked_until) > new Date()) {
       return res.status(429).json({ error: `Too many failed attempts. Try again after ${new Date(user.locked_until).toLocaleTimeString()}.` });
     }
 
-    const validPassword = await bcrypt.compare(password, user.password_hash);
-
     // SRS-017: Security settings (lockout threshold/duration, session
-    // length) are per-organization configurable — fall back to sane
-    // defaults if the org hasn't set any yet.
-    let orgSettings = { max_failed_login_attempts: MAX_FAILED_ATTEMPTS, lockout_duration_minutes: LOCK_DURATION_MINUTES, session_timeout_minutes: 1440 };
-    if (user.organization_id) {
-      const settingsResult = await pool.query("SELECT * FROM organization_settings WHERE organization_id = $1", [user.organization_id]);
-      if (settingsResult.rows[0]) orgSettings = settingsResult.rows[0];
-    }
+    // length) are per-organization configurable.
+    const orgSettings = await getOrgSecuritySettings(user.organization_id);
 
-    if (!validPassword) {
+    // The password is checked FIRST. Only someone who knows the password
+    // learns anything else about the account (role, suspended, ...), so the
+    // login form can't be used to discover which emails exist or their roles.
+    const validPassword = await bcrypt.compare(String(password), user.password_hash || DUMMY_HASH);
+    if (!validPassword || !user.password_hash) {
       const attempts = (user.failed_login_attempts || 0) + 1;
       const shouldLock = attempts >= orgSettings.max_failed_login_attempts;
       await pool.query(
         `UPDATE users SET failed_login_attempts = $1, locked_until = $2 WHERE id = $3`,
-        [attempts, shouldLock ? new Date(Date.now() + orgSettings.lockout_duration_minutes * 60 * 1000) : null, user.id]
+        [shouldLock ? 0 : attempts, shouldLock ? new Date(Date.now() + orgSettings.lockout_duration_minutes * 60 * 1000) : null, user.id]
       );
-      await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: "Wrong password" });
+      await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: shouldLock ? "Wrong password — account locked" : "Wrong password" });
       return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    // The Login screen's role dropdown is a UX convenience (routes the
+    // person to the right portal view) — it is NOT the source of
+    // truth for authorization. A mismatched selection is rejected.
+    const actualRole = user.is_super_admin ? "SuperAdmin" : user.role_name;
+    if (selected_role && actualRole !== selected_role && user.role_name !== selected_role) {
+      await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: `Role mismatch: selected ${selected_role}, account is ${user.role_name}` });
+      return res.status(401).json({ error: `This account is not a ${String(selected_role).replace(/([A-Z])/g, " $1").trim()}` });
+    }
+
+    const blocked = await accountBlockReason(user);
+    if (blocked) {
+      await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: blocked.details });
+      return res.status(blocked.status).json({ error: blocked.error });
     }
 
     await pool.query("UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1", [user.id]);
 
-    const token = jwt.sign(
-      { id: user.id, email: user.email, role: user.role_name || user.role, organization_id: user.organization_id, is_super_admin: !!user.is_super_admin },
-      process.env.JWT_SECRET,
-      { expiresIn: `${orgSettings.session_timeout_minutes || 1440}m` }
-    );
+    const token = signUserToken(user, orgSettings.session_timeout_minutes);
 
     const refreshToken = crypto.randomBytes(40).toString("hex");
     await pool.query(
@@ -201,36 +190,57 @@ router.post("/login", loginRateLimiter, async (req, res) => {
   }
 });
 
+// POST /api/auth/refresh   Body: { refreshToken }
+// Issues a new access token with the SAME claims as /login (including
+// is_super_admin) and the organization's configured session length. The
+// account is re-checked, so a suspended user / organization / department
+// can no longer keep a session alive with an old refresh token.
 router.post("/refresh", async (req, res) => {
   try {
-    const { refreshToken } = req.body;
-    if (!refreshToken) {
+    const { refreshToken } = req.body || {};
+    if (!refreshToken || typeof refreshToken !== "string") {
       return res.status(400).json({ error: "refreshToken is required" });
     }
 
     const result = await pool.query(
-      `SELECT s.*, u.email, u.organization_id, u.is_super_admin, r.name AS role_name, o.status AS org_status FROM sessions s
+      `SELECT s.id AS session_id, u.*, r.name AS role_name, o.status AS org_status FROM sessions s
        JOIN users u ON s.user_id = u.id
        LEFT JOIN roles r ON u.role_id = r.id
        LEFT JOIN organizations o ON u.organization_id = o.id
        WHERE s.refresh_token = $1 AND s.revoked = FALSE AND s.expires_at > NOW()`,
       [refreshToken]
     );
-    const session = result.rows[0];
-    if (!session) {
+    const user = result.rows[0];
+    if (!user) {
       return res.status(401).json({ error: "Invalid or expired refresh token" });
     }
-    if (!session.is_super_admin && session.org_status === "inactive") {
-      return res.status(403).json({ error: "This organization has been deleted. Dashboard access is no longer available." });
+
+    const blocked = await accountBlockReason(user);
+    if (blocked) {
+      await pool.query("UPDATE sessions SET revoked = TRUE WHERE id = $1", [user.session_id]);
+      return res.status(blocked.status).json({ error: blocked.error });
     }
 
-    const token = jwt.sign(
-      { id: session.user_id, email: session.email, role: session.role_name, organization_id: session.organization_id },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
+    const orgSettings = await getOrgSecuritySettings(user.organization_id);
+    const token = signUserToken(user, orgSettings.session_timeout_minutes);
 
     res.json({ token });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// POST /api/auth/logout   Body: { refreshToken }
+// Revokes the dashboard session on the server, so the refresh token can't be
+// used again after the user signs out.
+router.post("/logout", async (req, res) => {
+  try {
+    const { refreshToken } = req.body || {};
+    if (refreshToken && typeof refreshToken === "string") {
+      await pool.query("UPDATE sessions SET revoked = TRUE WHERE refresh_token = $1", [refreshToken]);
+    }
+    res.json({ success: true });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -260,26 +270,26 @@ router.post("/forgot-password", async (req, res) => {
       return res.status(429).json({ error: "Too many code requests. Please wait before requesting another." });
     }
 
-    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    // Cryptographically secure code; it is NEVER written to the server logs
+    // (set DEBUG_OTP=true locally if you need to see it while testing).
+    const otp = generateOtp();
     const otpHash = await bcrypt.hash(otp, 10);
     const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
 
+    // Only the newest code is valid — older unused codes stop working.
+    await pool.query("UPDATE password_reset_tokens SET used = TRUE WHERE user_id = $1 AND used = FALSE", [user.id]);
     await pool.query(
       `INSERT INTO password_reset_tokens (user_id, otp_hash, expires_at) VALUES ($1, $2, $3)`,
       [user.id, otpHash, expiresAt]
     );
-
-    // Always log the OTP server-side — a safety net in case the email
-    // provider is temporarily unavailable/restricted, so testing and
-    // demos aren't blocked by third-party email service issues.
-    console.log(`[OTP] Password reset code for ${email}: ${otp} (expires in ${OTP_EXPIRY_MINUTES} min)`);
+    debugLogOtp("Password reset code", email, otp);
 
     try {
       await sendOtpEmail(email, otp);
     } catch (emailErr) {
-      // Don't fail the request just because email delivery had an issue —
-      // the OTP is already logged above and can still be used/verified.
-      console.error("Email send failed (OTP still valid, see log above):", emailErr.message);
+      // The response stays the same (no hint whether the email exists);
+      // the failure is only recorded server-side, without the code.
+      console.error("Password reset email failed:", emailErr.message);
     }
 
     await logAudit({ userId: user.id, action: "password_reset_requested", status: "success", req, details: email });
@@ -321,7 +331,7 @@ router.post("/verify-otp", async (req, res) => {
       return res.status(429).json({ error: "Too many incorrect attempts. Please request a new code." });
     }
 
-    const validOtp = await bcrypt.compare(otp, resetToken.otp_hash);
+    const validOtp = await bcrypt.compare(String(otp), resetToken.otp_hash);
     if (!validOtp) {
       await pool.query("UPDATE password_reset_tokens SET attempts = attempts + 1 WHERE id = $1", [resetToken.id]);
       return res.status(400).json({ error: "Invalid verification code" });
@@ -341,9 +351,8 @@ router.post("/reset-password", async (req, res) => {
     if (!email || !otp || !password) {
       return res.status(400).json({ error: "email, otp and password are required" });
     }
-    if (!passwordMeetsComplexity(password)) {
-      return res.status(400).json({ error: "Password does not meet security requirements (8+ chars, upper, lower, number, symbol)" });
-    }
+    const ruleError = passwordRuleError(password);
+    if (ruleError) return res.status(400).json({ error: ruleError });
 
     const userResult = await pool.query("SELECT id, organization_id FROM users WHERE email = $1", [email]);
     const user = userResult.rows[0];
@@ -361,13 +370,18 @@ router.post("/reset-password", async (req, res) => {
     if (!resetToken) {
       return res.status(400).json({ error: "Please verify your code first" });
     }
-    const validOtp = await bcrypt.compare(otp, resetToken.otp_hash);
+    if (resetToken.attempts >= MAX_OTP_ATTEMPTS) {
+      return res.status(429).json({ error: "Too many incorrect attempts. Please request a new code." });
+    }
+    const validOtp = await bcrypt.compare(String(otp), resetToken.otp_hash);
     if (!validOtp || new Date(resetToken.expires_at) < new Date()) {
+      if (!validOtp) await pool.query("UPDATE password_reset_tokens SET attempts = attempts + 1 WHERE id = $1", [resetToken.id]);
       return res.status(400).json({ error: "Verification code is invalid or expired" });
     }
 
     const newHash = await bcrypt.hash(password, 10);
-    await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [newHash, user.id]);
+    await pool.query("UPDATE users SET password_hash = $1, failed_login_attempts = 0, locked_until = NULL WHERE id = $2", [newHash, user.id]);
+    await pool.query("UPDATE employees SET password_hash = $1 WHERE linked_user_id = $2", [newHash, user.id]);
     await pool.query("UPDATE password_reset_tokens SET used = TRUE WHERE id = $1", [resetToken.id]);
 
     await pool.query("UPDATE sessions SET revoked = TRUE WHERE user_id = $1", [user.id]);
@@ -389,9 +403,8 @@ router.patch("/change-password", requireAuth, async (req, res) => {
     if (!current_password || !new_password) {
       return res.status(400).json({ error: "current_password and new_password are required" });
     }
-    if (!passwordMeetsComplexity(new_password)) {
-      return res.status(400).json({ error: "Password does not meet security requirements (8+ chars, upper, lower, number, symbol)" });
-    }
+    const ruleError = passwordRuleError(new_password);
+    if (ruleError) return res.status(400).json({ error: ruleError });
 
     const result = await pool.query("SELECT * FROM users WHERE id = $1", [req.user.id]);
     const user = result.rows[0];
@@ -406,6 +419,8 @@ router.patch("/change-password", requireAuth, async (req, res) => {
 
     const newHash = await bcrypt.hash(new_password, 10);
     await pool.query("UPDATE users SET password_hash = $1 WHERE id = $2", [newHash, req.user.id]);
+    // A Department Manager's employee login uses the same password — keep both in sync.
+    await pool.query("UPDATE employees SET password_hash = $1 WHERE linked_user_id = $2", [newHash, req.user.id]);
     await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "password_changed", status: "success", req });
 
     res.json({ message: "Password updated successfully" });
@@ -455,43 +470,84 @@ router.get("/api-keys", requireAuth, async (req, res) => {
 // happens on the agent side (it decides whether to show this screen
 // at all); this endpoint just authenticates whoever is presented.
 
+const EMPLOYEE_MAX_FAILED_ATTEMPTS = 5;
+const EMPLOYEE_LOCK_MINUTES = 15;
+
+// Why an employee may not sign in / refresh: their own status, their
+// department's status, or their organization's status.
+function employeeBlockReason(employee) {
+  if (employee.status !== "active") return "Your account has been disabled";
+  if (employee.department_status && employee.department_status !== "active") return "Your department has been disabled. Contact your administrator.";
+  if (!employee.org_status || employee.org_status === "inactive") return "This organization has been deleted";
+  if (employee.org_status === "suspended") return "Your organization has been suspended. Contact your administrator.";
+  return null;
+}
+
+const EMPLOYEE_SELECT = `SELECT e.*, d.name AS department_name, d.organization_id, d.status AS department_status, o.status AS org_status
+       FROM employees e
+       JOIN departments d ON e.department_id = d.id
+       LEFT JOIN organizations o ON d.organization_id = o.id`;
+
 router.post("/employee-login", loginRateLimiter, async (req, res) => {
   try {
     const { employee_id, password } = req.body; // employee_id = employee_code OR email
-    if (!employee_id || !password) {
+    if (!employee_id || !password || typeof employee_id !== "string") {
       return res.status(400).json({ error: "Employee ID and password are required" });
     }
 
-    const result = await pool.query(
-      `SELECT e.*, d.name AS department_name, d.organization_id
-       FROM employees e
-       JOIN departments d ON e.department_id = d.id
-       WHERE e.employee_code = $1 OR e.email = $1`,
-      [employee_id]
-    );
+    const result = await pool.query(`${EMPLOYEE_SELECT} WHERE e.employee_code = $1 OR LOWER(e.email) = LOWER($1)`, [employee_id.trim()]);
+
+    // The same Employee ID / email can exist in more than one organization.
+    // Never guess which one is meant — only a unique match may sign in.
+    if (result.rows.length > 1) {
+      await bcrypt.compare(String(password), DUMMY_HASH);
+      await logAudit({ action: "employee_login_failed", status: "failure", req, details: `Ambiguous Employee ID ${employee_id} (${result.rows.length} matches)` });
+      return res.status(409).json({ error: "This Employee ID matches more than one account. Contact your administrator." });
+    }
     const employee = result.rows[0];
 
     if (!employee || !employee.password_hash) {
+      await bcrypt.compare(String(password), DUMMY_HASH);
       await logAudit({ action: "employee_login_failed", status: "failure", req, details: `No account/password set for ${employee_id}` });
       return res.status(401).json({ error: "Invalid Employee ID or Password" });
     }
-    if (employee.status !== "active") {
-      await logAudit({ organizationId: employee.organization_id, action: "employee_login_failed", status: "failure", req, details: "Account disabled" });
-      return res.status(403).json({ error: "Your account has been disabled" });
+
+    if (employee.locked_until && new Date(employee.locked_until) > new Date()) {
+      return res.status(429).json({ error: `Too many failed attempts. Try again after ${new Date(employee.locked_until).toLocaleTimeString()}.` });
     }
 
-    const validPassword = await bcrypt.compare(password, employee.password_hash);
+    // Password first — nothing about the account is revealed to a wrong password.
+    const validPassword = await bcrypt.compare(String(password), employee.password_hash);
     if (!validPassword) {
-      await logAudit({ organizationId: employee.organization_id, action: "employee_login_failed", status: "failure", req, details: "Wrong password" });
+      const attempts = (employee.failed_login_attempts || 0) + 1;
+      const shouldLock = attempts >= EMPLOYEE_MAX_FAILED_ATTEMPTS;
+      await pool.query(
+        "UPDATE employees SET failed_login_attempts = $1, locked_until = $2 WHERE id = $3",
+        [shouldLock ? 0 : attempts, shouldLock ? new Date(Date.now() + EMPLOYEE_LOCK_MINUTES * 60 * 1000) : null, employee.id]
+      );
+      await logAudit({ organizationId: employee.organization_id, action: "employee_login_failed", status: "failure", req, details: shouldLock ? `${employee.employee_code}: wrong password — account locked` : `${employee.employee_code}: wrong password` });
       return res.status(401).json({ error: "Invalid Employee ID or Password" });
     }
 
+    const blocked = employeeBlockReason(employee);
+    if (blocked) {
+      await logAudit({ organizationId: employee.organization_id, action: "employee_login_failed", status: "failure", req, details: `${employee.employee_code}: ${blocked}` });
+      return res.status(403).json({ error: blocked });
+    }
+
+    await pool.query("UPDATE employees SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1", [employee.id]);
+
     // The device the employee logged in on becomes their device (and joins their department if it had none).
+    // Only a device that proves itself with its device token (or a legacy device
+    // that has no token yet) can be linked this way.
     if (req.body.device_uid) {
       try {
-        const linked = await assignDeviceToLoggedInEmployee(pool, employee, req.body.device_uid);
+        const deviceCheck = await resolveDevice(req, res);
+        // Unknown device_uid: nothing to link, the login itself is still valid (same as before).
+        if (deviceCheck.error && deviceCheck.status !== 404) return res.status(deviceCheck.status).json({ error: deviceCheck.error });
+        const linked = deviceCheck.device ? await assignDeviceToLoggedInEmployee(pool, employee, deviceCheck.device.device_uid) : null;
         if (linked) {
-          await logAudit({ organizationId: employee.organization_id, action: "device_assigned", status: "success", req, details: `${req.body.device_uid} -> employee ${employee.employee_code} (employee login)` });
+          await logAudit({ organizationId: employee.organization_id, action: "device_assigned", status: "success", req, details: `${deviceCheck.device.device_uid} -> employee ${employee.employee_code} (employee login)` });
         }
       } catch (assignErr) {
         if (assignErr instanceof AssignmentError) {
@@ -533,18 +589,27 @@ router.post("/employee-login", loginRateLimiter, async (req, res) => {
 
 router.post("/employee-refresh", async (req, res) => {
   try {
-    const { refreshToken } = req.body;
-    if (!refreshToken) return res.status(400).json({ error: "refreshToken is required" });
+    const { refreshToken } = req.body || {};
+    if (!refreshToken || typeof refreshToken !== "string") return res.status(400).json({ error: "refreshToken is required" });
 
     const result = await pool.query(
-      `SELECT es.*, e.employee_code, e.department_id, e.organization_id, e.status
-       FROM employee_sessions es JOIN employees e ON es.employee_id = e.id
+      `SELECT es.id AS session_id, es.employee_id, es.expires_at, e.employee_code, e.department_id, e.status,
+              d.organization_id, d.status AS department_status, o.status AS org_status
+       FROM employee_sessions es
+       JOIN employees e ON es.employee_id = e.id
+       JOIN departments d ON e.department_id = d.id
+       LEFT JOIN organizations o ON d.organization_id = o.id
        WHERE es.refresh_token = $1 AND es.revoked = FALSE`,
       [refreshToken]
     );
     const session = result.rows[0];
-    if (!session || new Date(session.expires_at) < new Date() || session.status !== "active") {
+    if (!session || new Date(session.expires_at) < new Date()) {
       return res.status(401).json({ error: "Session expired — please log in again" });
+    }
+    const blocked = employeeBlockReason(session);
+    if (blocked) {
+      await pool.query("UPDATE employee_sessions SET revoked = TRUE WHERE id = $1", [session.session_id]);
+      return res.status(401).json({ error: blocked });
     }
 
     const token = jwt.sign(

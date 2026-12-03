@@ -8,6 +8,7 @@
 // record is saved, consumeVerification() so the same proof can't be reused.
 
 const bcrypt = require("bcryptjs");
+const { generateOtp } = require("./otp");
 const pool = require("../config/db");
 const { sendVerificationEmail } = require("../config/mailer");
 
@@ -38,7 +39,7 @@ async function sendCode(email, userId) {
     throw new VerificationError(`Please wait ${RESEND_COOLDOWN_SECONDS} seconds before requesting a new code`, 429);
   }
 
-  const otp = String(Math.floor(100000 + Math.random() * 900000));
+  const otp = generateOtp();
   const otpHash = await bcrypt.hash(otp, 10);
 
   // Older unused codes for this email (from this admin) stop working

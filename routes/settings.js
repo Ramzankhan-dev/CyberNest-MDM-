@@ -1,6 +1,7 @@
 const express = require("express");
 const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
+const requireRole = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
 
 const router = express.Router();
@@ -29,7 +30,7 @@ router.get("/", requireAuth, async (req, res) => {
 });
 
 // PUT /api/settings   (SRS-017 FR-01/02/06) — BR-04: security-relevant changes are audited
-router.put("/", requireAuth, async (req, res) => {
+router.put("/", requireAuth, requireRole("OrganizationAdmin"), async (req, res) => {
   try {
     const orgId = req.user.is_super_admin ? req.query.organization_id || req.user.organization_id : req.user.organization_id;
     await ensureSettings(orgId);
@@ -69,7 +70,7 @@ router.put("/", requireAuth, async (req, res) => {
 });
 
 // POST /api/settings/reset   (SRS-017 FR-05) — restore defaults
-router.post("/reset", requireAuth, async (req, res) => {
+router.post("/reset", requireAuth, requireRole("OrganizationAdmin"), async (req, res) => {
   try {
     const orgId = req.user.is_super_admin ? req.query.organization_id || req.user.organization_id : req.user.organization_id;
     await pool.query("DELETE FROM organization_settings WHERE organization_id = $1", [orgId]);

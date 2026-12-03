@@ -5,8 +5,23 @@ const requireAuth = require("../middleware/auth");
 const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId, blockSuperAdmin } = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
+const { tokenMatchesDevice } = require("../middleware/deviceAuth");
 
 const router = express.Router();
+
+// Only commands the Android agent actually understands can be sent.
+const RESTRICTION_TYPES = [
+  "camera", "bluetooth", "wifi", "usb", "screenshot", "usb_debugging", "hotspot",
+  "airplane_mode", "location", "factory_reset", "unknown_sources", "play_store",
+];
+const ALLOWED_COMMANDS = new Set([
+  ...RESTRICTION_TYPES.flatMap((t) => [`block_${t}`, `unblock_${t}`]),
+  "lock", "unlock", "wipe", "restart", "ring", "sync", "locate_device",
+  "refresh_policy", "list_apps", "set_auto_lock", "set_password_policy",
+  "set_geofence", "clear_geofence", "enable_kiosk", "disable_kiosk",
+  "block_app", "unblock_app", "uninstall_app",
+]);
+const PACKAGE_REQUIRED = new Set(["block_app", "unblock_app", "uninstall_app"]);
 
 // Sends one command to one device — shared by /send and /retry.
 async function dispatchCommand(device, commandType, issuedBy, packageName, req) {
@@ -26,16 +41,9 @@ async function dispatchCommand(device, commandType, issuedBy, packageName, req) 
 
     const updated = await pool.query("UPDATE commands SET status = 'sent' WHERE id = $1 RETURNING *", [commandLog.rows[0].id]);
 
-    // "lock" is now a persistent admin-controlled lock (not just an
-    // instant screen-lock) — the device shows a freeze screen it can't
-    // escape from, even across power-button screen off/on or a reboot,
-    // until an "unlock" command arrives. Track that state here so the
-    // dashboard can show the correct toggle (Lock vs Unlock).
-    if (commandType === "lock") {
-      await pool.query("UPDATE devices SET is_locked = TRUE WHERE id = $1", [device.id]);
-    } else if (commandType === "unlock") {
-      await pool.query("UPDATE devices SET is_locked = FALSE WHERE id = $1", [device.id]);
-    }
+    // devices.is_locked is NOT changed here any more — only when the device
+    // confirms it actually locked/unlocked (see POST /:id/ack). Otherwise an
+    // offline phone would show as "Locked" on the dashboard while it isn't.
 
     await logAudit({ userId: issuedBy, organizationId: device.organization_id, action: `command_${commandType}`, status: "success", req, details: `Device ${device.device_uid}` });
     return updated.rows[0];
@@ -70,6 +78,15 @@ router.post("/send", requireAuth, requireRole("OrganizationAdmin", "DepartmentMa
     const targets = device_uids && Array.isArray(device_uids) ? device_uids : device_uid ? [device_uid] : [];
     if (targets.length === 0 || !command_type) {
       return res.status(400).json({ error: "device_uid(s) and command_type are required" });
+    }
+    if (!ALLOWED_COMMANDS.has(command_type)) {
+      return res.status(400).json({ error: "Unknown command type" });
+    }
+    if (PACKAGE_REQUIRED.has(command_type) && (typeof package_name !== "string" || !/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(package_name))) {
+      return res.status(400).json({ error: "A valid package_name is required for this command" });
+    }
+    if (targets.length > 500) {
+      return res.status(400).json({ error: "Too many devices in one request (max 500)" });
     }
 
     const managedDeptId = req.user.role === "DepartmentManager" ? await getManagedDepartmentId(pool, req.user.id) : null;
@@ -121,29 +138,46 @@ router.post("/send", requireAuth, requireRole("OrganizationAdmin", "DepartmentMa
 });
 
 // POST /api/commands/:id/ack   (Called by the Android agent app)
+// Only the device the command was sent to may acknowledge it: the agent
+// proves this with its device token (X-Device-Token header).
 router.post("/:id/ack", async (req, res) => {
   try {
     const { id } = req.params;
+    if (!/^\d+$/.test(String(id))) return res.status(404).json({ error: "Command not found" });
     const { status, error_message } = req.body || {};
     const finalStatus = status === "failed" ? "failed" : "executed";
-    const result = await pool.query(
-      "UPDATE commands SET status = $1, executed_at = NOW(), error_message = $2 WHERE id = $3 AND status <> 'cancelled' RETURNING *",
-      [finalStatus, finalStatus === "failed" ? (error_message || null) : null, id]
+
+    const owner = await pool.query(
+      "SELECT d.*, c.status AS command_status FROM commands c JOIN devices d ON c.device_id = d.id WHERE c.id = $1",
+      [id]
     );
-    if (result.rows.length === 0) {
-      // A cancelled command stays cancelled even if the device acks it late.
-      const exists = await pool.query("SELECT status FROM commands WHERE id = $1", [id]);
-      if (exists.rows[0]?.status === "cancelled") return res.json({ message: "Command was cancelled" });
+    const device = owner.rows[0];
+    if (!device || !tokenMatchesDevice(req, device)) {
+      // Same answer for "no such command" and "not your command".
       return res.status(404).json({ error: "Command not found" });
     }
+    if (req.body && req.body.device_uid && req.body.device_uid !== device.device_uid) {
+      return res.status(404).json({ error: "Command not found" });
+    }
+    if (device.command_status === "cancelled") return res.json({ message: "Command was cancelled" });
+
+    const result = await pool.query(
+      "UPDATE commands SET status = $1, executed_at = NOW(), error_message = $2 WHERE id = $3 AND status <> 'cancelled' RETURNING *",
+      [finalStatus, finalStatus === "failed" ? (error_message ? String(error_message).slice(0, 1000) : null) : null, id]
+    );
+    if (result.rows.length === 0) return res.json({ message: "Command was cancelled" });
     const command = result.rows[0];
+
+    // The persistent admin lock state follows what the device really did.
+    if (finalStatus === "executed" && (command.command_type === "lock" || command.command_type === "unlock")) {
+      await pool.query("UPDATE devices SET is_locked = $1 WHERE id = $2", [command.command_type === "lock", command.device_id]);
+    }
 
     // Successful install_app commands get logged as an actual install
     // record — this is what powers duplicate-install prevention and
     // the install history view.
     if (finalStatus === "executed" && command.command_type === "install_app" && command.package_id) {
-      const deviceResult = await pool.query("SELECT organization_id FROM devices WHERE id = $1", [command.device_id]);
-      const orgId = deviceResult.rows[0]?.organization_id || null;
+      const orgId = device.organization_id || null;
       await pool.query(
         `INSERT INTO app_installs (app_package_id, device_id, organization_id, installed_by)
          VALUES ($1, $2, $3, $4)`,

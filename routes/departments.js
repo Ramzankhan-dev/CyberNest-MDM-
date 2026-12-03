@@ -2,9 +2,20 @@ const express = require("express");
 const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
 const { blockSuperAdmin, getManagedDepartmentId } = require("../middleware/roles");
+const requireRole = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
 
 const router = express.Router();
+
+// Creating, editing and deleting departments is an Organization Admin action.
+const orgAdminOnly = requireRole("OrganizationAdmin");
+
+// A department's default policy must belong to the same organization.
+async function policyInOrg(policyId, orgId) {
+  if (!policyId) return true;
+  const r = await pool.query("SELECT 1 FROM policies WHERE id = $1 AND organization_id = $2", [policyId, orgId]);
+  return r.rows.length > 0;
+}
 
 function isValidCode(code) {
   return /^[A-Z0-9]{2,20}$/.test(code);
@@ -13,7 +24,7 @@ function isValidCode(code) {
 // POST /api/departments   (SRS-005)
 // Super Admin is read-only for Departments — blockSuperAdmin below
 // returns 403 before this handler ever runs for a Super Admin caller.
-router.post("/", requireAuth, blockSuperAdmin, async (req, res) => {
+router.post("/", requireAuth, blockSuperAdmin, orgAdminOnly, async (req, res) => {
   try {
     const { name, code, description, default_policy_id, status } = req.body;
     const orgId = req.user.organization_id;
@@ -36,6 +47,7 @@ router.post("/", requireAuth, blockSuperAdmin, async (req, res) => {
       [orgId, name.trim()]
     );
     if (dupName.rows.length > 0) return res.status(409).json({ error: "Department name already exists" });
+    if (!(await policyInOrg(default_policy_id, orgId))) return res.status(400).json({ error: "Default policy not found" });
 
     const result = await pool.query(
       `INSERT INTO departments (organization_id, name, code, description, default_policy_id, status)
@@ -126,10 +138,11 @@ router.get("/", requireAuth, async (req, res) => {
 });
 
 // PUT /api/departments/:id   (SRS-005)
-router.put("/:id", requireAuth, blockSuperAdmin, async (req, res) => {
+router.put("/:id", requireAuth, blockSuperAdmin, orgAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, description, default_policy_id, status } = req.body;
+    if (!(await policyInOrg(default_policy_id, req.user.organization_id))) return res.status(400).json({ error: "Default policy not found" });
 
     // Confirm the department exists and belongs to this admin's org
     const existing = await pool.query("SELECT * FROM departments WHERE id = $1", [id]);
@@ -163,7 +176,7 @@ router.put("/:id", requireAuth, blockSuperAdmin, async (req, res) => {
 });
 
 // DELETE /api/departments/:id   (SRS-005 BR-05)
-router.delete("/:id", requireAuth, blockSuperAdmin, async (req, res) => {
+router.delete("/:id", requireAuth, blockSuperAdmin, orgAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
 
