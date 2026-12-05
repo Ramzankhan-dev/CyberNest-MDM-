@@ -10,6 +10,7 @@
 //   - policies WITH working hours apply only inside the window ("scheduled").
 //     One schedule is used for all scheduled rules: the kiosk policy's window
 //     has the highest priority, otherwise the most recently assigned one.
+const { AGENT_PACKAGE } = require("./protectedApps");
 
 const BOOLEAN_FLAGS = [
   "camera_blocked", "bluetooth_blocked", "wifi_restricted", "mobile_data_blocked", "usb_transfer_blocked",
@@ -152,7 +153,8 @@ function buildCommandsForPolicy(policy) {
   if (policy.password_required && policy.password_min_length) {
     commands.push({ type: "set_password_policy", extra: { min_length: String(policy.password_min_length), max_failed: String(policy.max_failed_attempts || 5) } });
   }
-  splitApps(policy.blocked_apps).forEach((pkg) => {
+  // The CyberNest Agent itself is never blocked (system protected).
+  splitApps(policy.blocked_apps).filter((pkg) => pkg !== AGENT_PACKAGE).forEach((pkg) => {
     commands.push({ type: "block_app", extra: { package_name: pkg } });
   });
   if (policy.kiosk_mode && !schedule) commands.push({ type: "enable_kiosk", extra: policy.kiosk_package ? { package_name: policy.kiosk_package } : {} });

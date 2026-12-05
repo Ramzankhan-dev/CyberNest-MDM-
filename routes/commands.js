@@ -6,6 +6,7 @@ const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId, blockSuperAdmin } = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
 const { deviceLabel, deviceNameSql } = require("../utils/deviceName");
+const { protectionFor } = require("../utils/protectedApps");
 const { tokenMatchesDevice } = require("../middleware/deviceAuth");
 
 const router = express.Router();
@@ -100,6 +101,11 @@ router.post("/send", requireAuth, requireRole("OrganizationAdmin", "DepartmentMa
     }
     if (targets.length > 500) {
       return res.status(400).json({ error: "Too many devices in one request (max 500)" });
+    }
+    // CyberNest Agent and Policy Template apps can never be blocked or uninstalled.
+    if (command_type === "block_app" || command_type === "uninstall_app") {
+      const protectedApp = await protectionFor(pool, req.user.organization_id, package_name);
+      if (protectedApp) return res.status(403).json({ error: protectedApp.message });
     }
 
     const managedDeptId = req.user.role === "DepartmentManager" ? await getManagedDepartmentId(pool, req.user.id) : null;

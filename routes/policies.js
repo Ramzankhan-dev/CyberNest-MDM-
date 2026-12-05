@@ -6,6 +6,7 @@ const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId, blockSuperAdmin } = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
 const { deviceLabel } = require("../utils/deviceName");
+const { getProtectedPackages, protectionFor } = require("../utils/protectedApps");
 const {
   mergePolicies, getDevicePolicies, getAssignedPolicies, isActive, pushView,
   buildCommandsForPolicy, buildUnblockDiff,
@@ -44,6 +45,17 @@ const POLICY_FIELDS = [
   "kiosk_mode", "kiosk_package", "working_hours_start", "working_hours_end",
 ];
 
+// A policy may never block the CyberNest Agent or a Policy Template app.
+async function protectedBlockedAppsError(orgId, blockedApps) {
+  if (blockedApps === undefined || blockedApps === null || blockedApps === "") return null;
+  const protectedPkgs = await getProtectedPackages(pool, orgId);
+  const hit = String(blockedApps).split(",").map((s) => s.trim()).filter(Boolean).find((pkg) => protectedPkgs.has(pkg));
+  if (!hit) return null;
+  return protectedPkgs.get(hit) === "system"
+    ? "CyberNest Agent (com.cybernest.agent) is system protected and cannot be blocked"
+    : `${hit} is managed by the organization's Policy Template and cannot be blocked`;
+}
+
 function isValidCode(code) {
   return /^[A-Z0-9]{2,20}$/.test(code);
 }
@@ -79,6 +91,9 @@ router.post("/", requireAuth, requireRole("OrganizationAdmin"), async (req, res)
 
     const dupCode = await pool.query("SELECT id FROM policies WHERE organization_id = $1 AND policy_code = $2", [orgId, policy_code]);
     if (dupCode.rows.length > 0) return res.status(409).json({ error: "Policy code already exists" });
+
+    const blockedAppsError = await protectedBlockedAppsError(orgId, req.body.blocked_apps);
+    if (blockedAppsError) return res.status(403).json({ error: blockedAppsError });
 
     const columns = ["name", "policy_code", "description", "organization_id"];
     const values = [name.trim(), policy_code, description || null, orgId];
@@ -176,6 +191,8 @@ router.put("/:id", requireAuth, blockSuperAdmin, orgAdminOnly, ownPolicy, async 
     }
 
     const { name, description } = req.body;
+    const blockedAppsError = await protectedBlockedAppsError(policy.organization_id, req.body.blocked_apps);
+    if (blockedAppsError) return res.status(403).json({ error: blockedAppsError });
     if (name) {
       const dupName = await pool.query(
         "SELECT id FROM policies WHERE organization_id = $1 AND LOWER(name) = LOWER($2) AND id != $3",
@@ -368,6 +385,8 @@ router.delete("/:id", requireAuth, blockSuperAdmin, orgAdminOnly, ownPolicy, asy
 // Sends one command to a device via FCM and logs it — shared helper
 // so applying a policy can fire off several commands in one go.
 async function sendCommandToDevice(device, commandType, issuedBy, extra = {}) {
+  // Never block a protected app (CyberNest Agent / Policy Template app), even if an older policy lists it.
+  if (commandType === "block_app" && await protectionFor(pool, device.organization_id, extra.package_name)) return;
   const commandLog = await pool.query(
     `INSERT INTO commands (device_id, command_type, issued_by, status)
      VALUES ($1, $2, $3, 'pending') RETURNING *`,

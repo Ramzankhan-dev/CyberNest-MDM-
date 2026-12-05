@@ -15,6 +15,7 @@ const { requireDevice, issueNewToken } = require("../middleware/deviceAuth");
 const { installTemplateAppsOnDevice } = require("../utils/policyTemplates");
 const { checkPreApprovedForToken } = require("../utils/preApprovedDevices");
 const { deviceLabel } = require("../utils/deviceName");
+const { getProtectedPackages } = require("../utils/protectedApps");
 
 const router = express.Router();
 
@@ -867,7 +868,10 @@ router.get("/:device_uid/apps", requireAuth, async (req, res) => {
        ORDER BY da.app_name ASC`,
       [device_uid, req.user.organization_id]
     );
-    res.json(result.rows);
+    // protected: "system" (CyberNest Agent) | "template" (Policy Template app) | null —
+    // protected apps can't be blocked or uninstalled (enforced in /api/commands/send).
+    const protectedPkgs = await getProtectedPackages(pool, req.user.organization_id);
+    res.json(result.rows.map((row) => ({ ...row, protected: protectedPkgs.get(row.package_name) || null })));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });

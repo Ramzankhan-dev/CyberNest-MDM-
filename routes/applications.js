@@ -12,6 +12,7 @@ const requireRole = require("../middleware/roles");
 const orgAdminOnly = requireRole("OrganizationAdmin");
 const logAudit = require("../utils/auditLog");
 const { deviceLabel, deviceNameSql } = require("../utils/deviceName");
+const { protectionFor } = require("../utils/protectedApps");
 const { readApkInfo } = require("../utils/apkInfo");
 
 const router = express.Router();
@@ -544,6 +545,8 @@ router.patch("/:id/block", requireAuth, orgAdminOnly, async (req, res) => {
     const { id } = req.params;
     const owned = await pool.query("SELECT * FROM applications WHERE id = $1 AND organization_id = $2", [id, req.user.organization_id]);
     if (owned.rows[0] && templateLockedError(owned.rows[0])) return res.status(403).json({ error: templateLockedError(owned.rows[0]) });
+    const protectedBlock = owned.rows[0] && await protectionFor(pool, req.user.organization_id, owned.rows[0].package_name);
+    if (protectedBlock) return res.status(403).json({ error: protectedBlock.message });
     const appResult = await pool.query("UPDATE applications SET status = 'blocked', updated_at = NOW() WHERE id = $1 AND organization_id = $2 RETURNING *", [id, req.user.organization_id]);
     const app = appResult.rows[0];
     if (!app) return res.status(404).json({ error: "Application not found" });
@@ -595,6 +598,8 @@ router.delete("/:id", requireAuth, orgAdminOnly, async (req, res) => {
     if (existing.rows.length === 0) return res.status(404).json({ error: "Application not found" });
     const app = existing.rows[0];
     if (templateLockedError(app)) return res.status(403).json({ error: templateLockedError(app) });
+    const protectedDelete = await protectionFor(pool, req.user.organization_id, app.package_name);
+    if (protectedDelete) return res.status(403).json({ error: protectedDelete.message });
 
     const devices = await devicesWithAppInstalled(app.organization_id, app.package_name);
     let uninstallsSent = 0;
