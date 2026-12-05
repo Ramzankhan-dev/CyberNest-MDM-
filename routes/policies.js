@@ -35,7 +35,7 @@ async function ownPolicy(req, res, next) {
 const orgAdminOnly = requireRole("OrganizationAdmin");
 
 const POLICY_FIELDS = [
-  "camera_blocked", "bluetooth_blocked", "wifi_restricted", "usb_transfer_blocked",
+  "camera_blocked", "bluetooth_blocked", "wifi_restricted", "mobile_data_blocked", "usb_transfer_blocked",
   "screenshot_blocked", "usb_debugging_blocked", "mobile_hotspot_blocked",
   "airplane_mode_blocked", "location_services_blocked", "factory_reset_blocked",
   "password_required", "password_min_length", "max_failed_attempts", "auto_lock_timeout_minutes",

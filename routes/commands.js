@@ -11,7 +11,7 @@ const router = express.Router();
 
 // Only commands the Android agent actually understands can be sent.
 const RESTRICTION_TYPES = [
-  "camera", "bluetooth", "wifi", "usb", "screenshot", "usb_debugging", "hotspot",
+  "camera", "bluetooth", "wifi", "mobile_data", "usb", "screenshot", "usb_debugging", "hotspot",
   "airplane_mode", "location", "factory_reset", "unknown_sources", "play_store",
 ];
 const ALLOWED_COMMANDS = new Set([
@@ -40,6 +40,18 @@ async function dispatchCommand(device, commandType, issuedBy, packageName, req) 
     await admin.messaging().send({ token: device.fcm_token, data: messageData });
 
     const updated = await pool.query("UPDATE commands SET status = 'sent' WHERE id = $1 RETURNING *", [commandLog.rows[0].id]);
+
+    // App block / unblock: store the new status right away, so the device's
+    // Apps tab keeps showing it (the agent confirms it again once applied).
+    if (packageName && (commandType === "block_app" || commandType === "unblock_app")) {
+      await pool.query(
+        `INSERT INTO device_apps (device_id, package_name, status)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (device_id, package_name)
+         DO UPDATE SET status = EXCLUDED.status, updated_at = NOW()`,
+        [device.id, packageName, commandType === "block_app" ? "blocked" : "allowed"]
+      );
+    }
 
     // devices.is_locked is NOT changed here any more — only when the device
     // confirms it actually locked/unlocked (see POST /:id/ack). Otherwise an

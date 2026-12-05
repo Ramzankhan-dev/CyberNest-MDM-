@@ -45,7 +45,7 @@ router.get("/dashboard", async (req, res) => {
               e.name AS employee_name,
               dept.name AS department_name,
               p.id AS policy_id, p.name AS policy_name, p.version AS policy_version,
-              p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted, p.usb_transfer_blocked, p.kiosk_mode,
+              p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted, p.mobile_data_blocked, p.usb_transfer_blocked, p.kiosk_mode,
               dp.assigned_at
        FROM devices dv
        LEFT JOIN organizations org ON dv.organization_id = org.id
@@ -85,6 +85,7 @@ router.get("/dashboard", async (req, res) => {
         camera_blocked: !!device.camera_blocked,
         bluetooth_blocked: !!device.bluetooth_blocked,
         wifi_restricted: !!device.wifi_restricted,
+        mobile_data_blocked: !!device.mobile_data_blocked,
         usb_transfer_blocked: !!device.usb_transfer_blocked,
         kiosk_mode: !!device.kiosk_mode,
       },
@@ -373,7 +374,7 @@ router.get("/policy-history", async (req, res) => {
     if (!device) return res.status(404).json({ error: "Device not found" });
 
     const result = await pool.query(
-      `SELECT p.name, p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted,
+      `SELECT p.name, p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted, p.mobile_data_blocked,
               p.usb_transfer_blocked, p.kiosk_mode, dp.assigned_at
        FROM device_policies dp JOIN policies p ON dp.policy_id = p.id
        WHERE dp.device_id = $1 ORDER BY dp.assigned_at DESC`,

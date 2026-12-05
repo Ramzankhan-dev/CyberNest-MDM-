@@ -190,6 +190,7 @@ router.post("/confirm", async (req, res) => {
           if (policy.camera_blocked) commandTypes.push("block_camera");
           if (policy.bluetooth_blocked) commandTypes.push("block_bluetooth");
           if (policy.wifi_restricted) commandTypes.push("block_wifi");
+          if (policy.mobile_data_blocked) commandTypes.push("block_mobile_data");
           if (policy.usb_transfer_blocked) commandTypes.push("block_usb");
           for (const cmdType of commandTypes) {
             try {
@@ -584,6 +585,80 @@ router.get("/map", requireAuth, requireDeviceMapAccess, async (req, res) => {
   }
 });
 
+// GET /api/devices/:device_uid/restrictions   (dashboard — Commands tab)
+// Current on/off state of each restriction the Commands tab can toggle, so
+// every button shows the right action (Block camera <-> Unblock camera).
+// State = the latest command for that restriction that was not failed or
+// cancelled; if none was ever sent, the device's effective policy decides.
+const TOGGLE_PAIRS = {
+  camera: ["block_camera", "unblock_camera", "camera_blocked"],
+  bluetooth: ["block_bluetooth", "unblock_bluetooth", "bluetooth_blocked"],
+  wifi: ["block_wifi", "unblock_wifi", "wifi_restricted"],
+  mobile_data: ["block_mobile_data", "unblock_mobile_data", "mobile_data_blocked"],
+  location: ["block_location", "unblock_location", "location_services_blocked"],
+  kiosk: ["enable_kiosk", "disable_kiosk", "kiosk_mode"],
+  locked: ["lock", "unlock", null],
+};
+
+const POLICY_REFRESHED = new Set(["camera", "bluetooth", "wifi", "mobile_data"]);
+
+router.get("/:device_uid/restrictions", requireAuth, async (req, res) => {
+  try {
+    const { device_uid } = req.params;
+    const params = [device_uid];
+    let orgCondition = "";
+    if (!req.user.is_super_admin) {
+      params.push(req.user.organization_id);
+      orgCondition = "AND dv.organization_id = $2";
+    }
+    const found = await pool.query(
+      `SELECT dv.*, COALESCE(dv.department_id, e.department_id) AS scope_department_id, e.role AS holder_role
+         FROM devices dv LEFT JOIN employees e ON e.device_id = dv.id
+        WHERE dv.device_uid = $1 ${orgCondition}`,
+      params
+    );
+    const device = found.rows[0];
+    if (!device) return res.status(404).json({ error: "Device not found" });
+    if (req.user.role === "DepartmentManager") {
+      const managedDeptId = await getManagedDepartmentId(pool, req.user.id);
+      if (!managedDeptId || device.scope_department_id !== managedDeptId || device.holder_role === "DepartmentManager") {
+        return res.status(404).json({ error: "Device not found" });
+      }
+    }
+
+    // "refresh_policy" makes the agent re-apply camera, Bluetooth, Wi-Fi and
+    // mobile data from the policy, so a refresh newer than the last toggle
+    // means the policy decides those four again.
+    const types = [...Object.values(TOGGLE_PAIRS).flatMap(([on, off]) => [on, off]), "refresh_policy"];
+    const latest = await pool.query(
+      `SELECT DISTINCT ON (command_type) command_type, issued_at, id
+         FROM commands
+        WHERE device_id = $1 AND command_type = ANY($2::text[]) AND status IN ('pending', 'sent', 'executed')
+        ORDER BY command_type, issued_at DESC, id DESC`,
+      [device.id, types]
+    );
+    const lastOf = {};
+    latest.rows.forEach((r) => { lastOf[r.command_type] = r; });
+    const newer = (a, b) => (!b || (a && (new Date(a.issued_at) > new Date(b.issued_at) || (+new Date(a.issued_at) === +new Date(b.issued_at) && a.id > b.id))));
+
+    const effective = mergePolicies(await getDevicePolicies(pool, device.id));
+    const state = {};
+    for (const [key, [on, off, policyFlag]] of Object.entries(TOGGLE_PAIRS)) {
+      const a = lastOf[on];
+      const b = lastOf[off];
+      const refresh = lastOf.refresh_policy;
+      const resetByRefresh = !!(POLICY_REFRESHED.has(key) && refresh && newer(refresh, newer(a, b) ? a : b));
+      if ((a || b) && !resetByRefresh) state[key] = !!newer(a, b);
+      else if (key === "locked") state[key] = !!device.is_locked;
+      else state[key] = !!(effective && effective[policyFlag]);
+    }
+    res.json({ device_uid, state });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
 // Conflict notices are throttled: a heartbeat arrives every 30s, the audit log needs one entry, not hundreds.
 const imeiConflictLoggedAt = new Map();
 
@@ -709,7 +784,7 @@ router.get("/:device_uid/policy-history", requireAuth, async (req, res) => {
     }
 
     const result = await pool.query(
-      `SELECT p.id, p.name, p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted,
+      `SELECT p.id, p.name, p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted, p.mobile_data_blocked,
               p.usb_transfer_blocked, p.kiosk_mode, dp.assigned_at
        FROM device_policies dp
        JOIN devices d ON dp.device_id = d.id

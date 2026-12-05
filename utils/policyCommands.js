@@ -12,7 +12,7 @@
 //     has the highest priority, otherwise the most recently assigned one.
 
 const BOOLEAN_FLAGS = [
-  "camera_blocked", "bluetooth_blocked", "wifi_restricted", "usb_transfer_blocked",
+  "camera_blocked", "bluetooth_blocked", "wifi_restricted", "mobile_data_blocked", "usb_transfer_blocked",
   "screenshot_blocked", "usb_debugging_blocked", "mobile_hotspot_blocked",
   "airplane_mode_blocked", "location_services_blocked", "factory_reset_blocked",
   "password_required", "prevent_unknown_sources", "prevent_play_store",
@@ -138,6 +138,7 @@ function buildCommandsForPolicy(policy) {
   if (policy.camera_blocked && !schedule) commands.push({ type: "block_camera" });
   if (policy.bluetooth_blocked && !schedule) commands.push({ type: "block_bluetooth" });
   if (policy.wifi_restricted) commands.push({ type: "block_wifi" });
+  if (policy.mobile_data_blocked) commands.push({ type: "block_mobile_data" });
   if (policy.usb_transfer_blocked) commands.push({ type: "block_usb" });
   if (policy.screenshot_blocked) commands.push({ type: "block_screenshot" });
   if (policy.usb_debugging_blocked) commands.push({ type: "block_usb_debugging" });
@@ -167,6 +168,7 @@ function buildUnblockCommandsForPolicy(policy) {
   if (policy.camera_blocked) commands.push({ type: "unblock_camera" });
   if (policy.bluetooth_blocked) commands.push({ type: "unblock_bluetooth" });
   if (policy.wifi_restricted) commands.push({ type: "unblock_wifi" });
+  if (policy.mobile_data_blocked) commands.push({ type: "unblock_mobile_data" });
   if (policy.usb_transfer_blocked) commands.push({ type: "unblock_usb" });
   if (policy.screenshot_blocked) commands.push({ type: "unblock_screenshot" });
   if (policy.usb_debugging_blocked) commands.push({ type: "unblock_usb_debugging" });

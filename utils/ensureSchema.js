@@ -7,6 +7,8 @@ const pool = require("../config/db");
 const STATEMENTS = [
   // Profile picture
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT`,
+  // Policy: restrict mobile data (same behaviour as the Wi-Fi restriction)
+  `ALTER TABLE policies ADD COLUMN IF NOT EXISTS mobile_data_blocked BOOLEAN DEFAULT FALSE`,
   // Live Chat "last seen"
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMP`,
   // Admin notification bell
