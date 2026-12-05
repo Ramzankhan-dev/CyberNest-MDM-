@@ -24,6 +24,7 @@ const logAudit = require("../utils/auditLog");
 const { notifySupportTicket } = require("../utils/adminNotifications");
 const {
   FAQ_SEED,
+  RETIRED_FAQ_QUESTIONS,
   SUGGESTED_PROMPTS,
   retrieveKnowledge,
   buildSystemPrompt,
@@ -78,26 +79,38 @@ function cacheSet(role, question, value) {
 
 // ---- Knowledge base access -------------------------------------------------
 
-// Seed the default FAQ rows the first time the table is empty. Best-effort:
-// if the table is missing (migration not run) we simply use the in-code
-// defaults as an offline fallback, so the assistant still works.
-async function ensureFaqSeed() {
-  try {
-    const count = await pool.query("SELECT COUNT(*)::int AS n FROM faq_entries");
-    if (count.rows[0].n > 0) return;
-    for (const f of FAQ_SEED) {
-      await pool.query(
-        `INSERT INTO faq_entries (question, answer, category, keywords, allowed_roles, is_active)
-         VALUES ($1, $2, $3, $4, $5::text[], TRUE)
-         ON CONFLICT (question) DO NOTHING`,
-        [f.question, f.answer, f.category, f.keywords || "", f.allowed_roles]
-      );
-    }
-    console.log(`[ai-support] Seeded ${FAQ_SEED.length} default FAQ entries.`);
-  } catch (err) {
-    // Table not created yet — the in-code defaults still serve the assistant.
-    console.warn("[ai-support] FAQ seed skipped:", err.message);
+// Keeps the default FAQ rows in `faq_entries` in step with FAQ_SEED, once per
+// server start: default rows are inserted or updated to the current text, and
+// default questions that were replaced (RETIRED_FAQ_QUESTIONS) are switched
+// off. FAQ rows with other questions are left untouched. Best-effort: if the
+// table is missing, the in-code defaults still serve the assistant.
+let faqSeedDone = null;
+function ensureFaqSeed() {
+  if (!faqSeedDone) {
+    faqSeedDone = (async () => {
+      try {
+        for (const f of FAQ_SEED) {
+          await pool.query(
+            `INSERT INTO faq_entries (question, answer, category, keywords, allowed_roles, is_active)
+             VALUES ($1, $2, $3, $4, $5::text[], TRUE)
+             ON CONFLICT (question) DO UPDATE SET
+               answer = EXCLUDED.answer, category = EXCLUDED.category, keywords = EXCLUDED.keywords,
+               allowed_roles = EXCLUDED.allowed_roles, is_active = TRUE, updated_at = NOW()`,
+            [f.question, f.answer, f.category, f.keywords || "", f.allowed_roles]
+          );
+        }
+        await pool.query(
+          "UPDATE faq_entries SET is_active = FALSE, updated_at = NOW() WHERE question = ANY($1::text[]) AND is_active = TRUE",
+          [RETIRED_FAQ_QUESTIONS]
+        );
+        console.log(`[ai-support] FAQ knowledge base synced (${FAQ_SEED.length} entries).`);
+      } catch (err) {
+        faqSeedDone = null; // try again on the next request
+        console.warn("[ai-support] FAQ seed skipped:", err.message);
+      }
+    })();
   }
+  return faqSeedDone;
 }
 
 // Load active FAQ entries. Falls back to the in-code defaults if the DB is
