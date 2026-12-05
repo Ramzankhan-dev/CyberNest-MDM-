@@ -6,6 +6,7 @@ const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId, blockSuperAdmin } = require("../middleware/roles");
 
 const logAudit = require("../utils/auditLog");
+const { notifyDeviceEnrolled } = require("../utils/adminNotifications");
 const admin = require("../config/firebase");
 const { getDevicePolicies, mergePolicies, pushView, buildCommandsForPolicy, buildUnblockDiff, getEffectivePolicyByUid } = require("../utils/policyCommands");
 const { cleanImei } = require("../utils/imei");
@@ -13,6 +14,8 @@ const { resolveImeiForDevice } = require("../utils/imeiDedupe");
 const { requireDevice, issueNewToken } = require("../middleware/deviceAuth");
 const { installTemplateAppsOnDevice } = require("../utils/policyTemplates");
 const { checkPreApprovedForToken } = require("../utils/preApprovedDevices");
+const { deviceLabel } = require("../utils/deviceName");
+const { getProtectedPackages } = require("../utils/protectedApps");
 
 const router = express.Router();
 
@@ -43,10 +46,11 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
       return res.status(400).json({ error: "Select a pre-assigned device before generating an enrollment QR code" });
     }
     if (!/^\d+$/.test(String(pre_approved_device_id))) return res.status(400).json({ error: "Pre-assigned device not found" });
-    const pa = await pool.query("SELECT id, status FROM pre_approved_devices WHERE id = $1 AND org_id = $2", [pre_approved_device_id, req.user.organization_id]);
+    const pa = await pool.query("SELECT id, status, device_name FROM pre_approved_devices WHERE id = $1 AND org_id = $2", [pre_approved_device_id, req.user.organization_id]);
     if (!pa.rows[0]) return res.status(400).json({ error: "Pre-assigned device not found" });
     if (pa.rows[0].status !== "available") return res.status(409).json({ error: "This pre-assigned device is already enrolled" });
     const preApprovedId = pa.rows[0].id;
+    const deviceName = pa.rows[0].device_name;
 
     let expiryHours = 24;
     if (enrollment_profile_id) {
@@ -63,9 +67,9 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
     const tokenExpiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1000);
 
     const result = await pool.query(
-      `INSERT INTO devices (device_uid, employee_name, status, organization_id, enrollment_profile_id, token_expires_at, department_id, pre_approved_device_id)
-       VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7) RETURNING *`,
-      [device_uid, employee_name || null, req.user.organization_id, enrollment_profile_id || null, tokenExpiresAt, resolvedDepartmentId, preApprovedId]
+      `INSERT INTO devices (device_uid, employee_name, status, organization_id, enrollment_profile_id, token_expires_at, department_id, pre_approved_device_id, device_name)
+       VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [device_uid, employee_name || null, req.user.organization_id, enrollment_profile_id || null, tokenExpiresAt, resolvedDepartmentId, preApprovedId, deviceName]
     );
 
     res.status(201).json({ message: "Enrollment token generated", device: result.rows[0] });
@@ -105,6 +109,9 @@ router.post("/confirm", async (req, res) => {
       return res.status(409).json({ error: "This enrollment code has already been used" });
     }
 
+    // Name assigned through Pre-Approved Devices (kept as-is for legacy devices).
+    let assignedName = pendingDevice.device_name || null;
+
     // Pre-approved company device: the scanning phone's Serial Number (and IMEI,
     // when the admin registered one) must match, otherwise enrollment is refused
     // and the pre-approved device stays available.
@@ -119,6 +126,7 @@ router.post("/confirm", async (req, res) => {
         });
         return res.status(check.status).json({ error: check.error });
       }
+      assignedName = check.record.device_name;
       // Claim it atomically — two phones racing with QR codes for the same record can't both win.
       const claimed = await pool.query(
         `UPDATE pre_approved_devices SET status = 'enrolled', enrolled_device_id = $1, enrolled_at = NOW()
@@ -134,17 +142,38 @@ router.post("/confirm", async (req, res) => {
       `UPDATE devices
        SET imei = COALESCE($1, imei), model = $2, android_version = $3, fcm_token = $4,
            status = 'online', last_seen = NOW(),
-           serial_number = COALESCE($6, serial_number), imei2 = COALESCE($7, imei2)
+           serial_number = COALESCE($6, serial_number), imei2 = COALESCE($7, imei2),
+           device_name = $8
        WHERE device_uid = $5 RETURNING *`,
       [cleanImei(imei), model, android_version, fcm_token, device_uid,
-       serial_number ? String(serial_number).trim().slice(0, 64) : null, cleanImei(imei2)]
+       serial_number ? String(serial_number).trim().slice(0, 64) : null, cleanImei(imei2), assignedName]
     );
 
     const device = result.rows[0];
     // The device's own secret — returned once, in the body and in the
     // X-Device-Token-Issued header. Only its hash is stored.
     const deviceToken = await issueNewToken(device.id, res);
-    await logAudit({ organizationId: device.organization_id, action: "device_enrollment_confirm", status: "success", req, details: device_uid });
+    await logAudit({ organizationId: device.organization_id, action: "device_enrollment_confirm", status: "success", req, details: deviceLabel(device), deviceId: device.id });
+
+    // Admin notification bell: tell the Organization Admin, once, that enrollment
+    // completed (de-duplicated on device id). Never breaks the enrollment response.
+    try {
+      let departmentName = null;
+      if (device.department_id) {
+        const dept = await pool.query("SELECT name FROM departments WHERE id = $1", [device.department_id]);
+        departmentName = dept.rows[0]?.name || null;
+      }
+      await notifyDeviceEnrolled({
+        organizationId: device.organization_id,
+        deviceId: device.id,
+        deviceName: deviceLabel(device),
+        deviceUid: device.device_uid,
+        employeeName: device.employee_name,
+        departmentName,
+      });
+    } catch (notifyErr) {
+      console.error("Device enrollment notification failed:", notifyErr.message);
+    }
 
     // Top priority: the organization's Policy Template apps are assigned (Locked)
     // and their silent installs are pushed before anything else is sent.
@@ -169,6 +198,7 @@ router.post("/confirm", async (req, res) => {
           if (policy.camera_blocked) commandTypes.push("block_camera");
           if (policy.bluetooth_blocked) commandTypes.push("block_bluetooth");
           if (policy.wifi_restricted) commandTypes.push("block_wifi");
+          if (policy.mobile_data_blocked) commandTypes.push("block_mobile_data");
           if (policy.usb_transfer_blocked) commandTypes.push("block_usb");
           for (const cmdType of commandTypes) {
             try {
@@ -217,7 +247,7 @@ router.get("/", requireAuth, async (req, res) => {
 
     if (search) {
       params.push(`%${search}%`);
-      conditions.push(`(dv.employee_name ILIKE $${params.length} OR dv.device_uid ILIKE $${params.length} OR dv.model ILIKE $${params.length} OR dv.imei ILIKE $${params.length} OR e.name ILIKE $${params.length} OR d.name ILIKE $${params.length})`);
+      conditions.push(`(dv.device_name ILIKE $${params.length} OR dv.employee_name ILIKE $${params.length} OR dv.device_uid ILIKE $${params.length} OR dv.model ILIKE $${params.length} OR dv.imei ILIKE $${params.length} OR e.name ILIKE $${params.length} OR d.name ILIKE $${params.length})`);
     }
     if (req.user.role === "DepartmentManager") {
       // The device held by a Department Manager is managed by the Organization Admin only.
@@ -260,7 +290,7 @@ router.get("/", requireAuth, async (req, res) => {
     else if (status === "pending") conditions.push("dv.status = 'pending'");
 
     let orderBy = "dv.enrolled_at DESC";
-    if (sort === "name") orderBy = "dv.employee_name ASC";
+    if (sort === "name") orderBy = "dv.device_name ASC NULLS LAST, dv.employee_name ASC";
     else if (sort === "battery") orderBy = "dv.battery_level DESC NULLS LAST";
     else if (sort === "android_version") orderBy = "dv.android_version ASC";
     else if (sort === "last_sync") orderBy = "dv.last_seen DESC NULLS LAST";
@@ -327,6 +357,310 @@ router.get("/stats", requireAuth, async (req, res) => {
       locked_devices: parseInt(lockedCount.rows[0].count),
       policy_violations: parseInt(rooted.rows[0].count),
     });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/devices/map   (Super Admin, Organization Admin, Department Manager)
+//
+// Feeds the dashboard's "Device Map" page: every registered device the caller
+// may see, with its last-known GPS fix, plus summary counts and the data for
+// the filter dropdowns.
+//
+// Reuses existing data only — no new tables or columns:
+//   * location  -> devices.last_lat / last_lng / last_location_at
+//                  (written by POST /api/agent/location after a "locate_device"
+//                   command, and by POST /api/agent/geofence-alert)
+//   * status    -> devices.last_seen (written by the 30 s heartbeat). Online =
+//                  heartbeat within the last 90 s, exactly like GET /api/devices.
+//                  Status is NEVER derived from whether a GPS fix exists.
+//   * employee / department -> same joins GET /api/devices already uses.
+//
+// Tenant isolation is enforced here, not in the frontend:
+//   * Organization Admin -> always their own JWT's organization_id; any
+//     organization_id sent in the query string is ignored.
+//   * Super Admin        -> every organization; organization_id is only an
+//     optional narrowing filter.
+//   * Department Manager -> only the department they manage (looked up from
+//     their own user id, never from the request); department_id in the query
+//     is ignored. Devices held by a Department Manager stay Organization-Admin-
+//     only, same rule as GET /api/devices.
+//   * Anyone else -> 403.
+// ---------------------------------------------------------------------------
+const MAP_ONLINE_SQL = "(dv.last_seen IS NOT NULL AND dv.last_seen > NOW() - INTERVAL '90 seconds')";
+const MAP_HAS_LOCATION_SQL =
+  "(dv.last_lat IS NOT NULL AND dv.last_lng IS NOT NULL AND dv.last_lat BETWEEN -90 AND 90 AND dv.last_lng BETWEEN -180 AND 180)";
+const MAP_MAX_PAGE_SIZE = 1000;
+
+function requireDeviceMapAccess(req, res, next) {
+  if (req.user && (req.user.is_super_admin === true || req.user.role === "OrganizationAdmin" || req.user.role === "DepartmentManager")) return next();
+  return res.status(403).json({ error: "You don't have permission to view the device map" });
+}
+
+router.get("/map", requireAuth, requireDeviceMapAccess, async (req, res) => {
+  try {
+    const isSuperAdmin = req.user.is_super_admin === true;
+    const isManager = !isSuperAdmin && req.user.role === "DepartmentManager";
+    const { search, status, organization_id } = req.query;
+    // A Department Manager's department comes from the database, not from the request.
+    const department_id = isManager ? undefined : req.query.department_id;
+
+    const page = req.query.page === undefined ? 1 : Number(req.query.page);
+    const limit = req.query.limit === undefined ? MAP_MAX_PAGE_SIZE : Number(req.query.limit);
+    if (!Number.isInteger(page) || page < 1) return res.status(400).json({ error: "page must be a positive integer" });
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAP_MAX_PAGE_SIZE) {
+      return res.status(400).json({ error: `limit must be between 1 and ${MAP_MAX_PAGE_SIZE}` });
+    }
+    if (status && !["all", "online", "offline"].includes(status)) {
+      return res.status(400).json({ error: "status must be all, online or offline" });
+    }
+    if (department_id && department_id !== "unassigned" && !/^\d+$/.test(String(department_id))) {
+      return res.status(400).json({ error: "department_id must be a number or 'unassigned'" });
+    }
+
+    // Scope: the organization comes from the verified token for an Organization Admin.
+    let scopeOrgId = null;
+    if (isSuperAdmin) {
+      if (organization_id) {
+        if (!/^\d+$/.test(String(organization_id))) return res.status(400).json({ error: "organization_id must be a number" });
+        scopeOrgId = parseInt(organization_id, 10);
+      }
+    } else {
+      scopeOrgId = req.user.organization_id;
+      if (!scopeOrgId) return res.status(403).json({ error: "Your account is not linked to an organization" });
+    }
+
+    // Conditions shared by the summary counts and the device list.
+    // Pending rows are unused enrollment tokens (no phone has enrolled yet), so they are not devices.
+    const baseConditions = [
+      "COALESCE(dv.status, '') <> 'pending'",
+      "COALESCE(o.status, 'active') <> 'inactive'", // deleted organizations stay hidden, as everywhere else
+    ];
+    const params = [];
+    if (scopeOrgId) {
+      params.push(scopeOrgId);
+      baseConditions.push(`dv.organization_id = $${params.length}`);
+    }
+    let managedDeptId = null;
+    if (isManager) {
+      managedDeptId = await getManagedDepartmentId(pool, req.user.id);
+      if (managedDeptId) {
+        params.push(managedDeptId);
+        baseConditions.push(`COALESCE(dv.department_id, e.department_id) = $${params.length}`);
+        // The device held by a Department Manager is managed by the Organization Admin only.
+        baseConditions.push("NOT EXISTS (SELECT 1 FROM employees mgr_e WHERE mgr_e.device_id = dv.id AND mgr_e.role = 'DepartmentManager')");
+      } else {
+        baseConditions.push("1 = 0"); // not managing any department yet — nothing to show
+      }
+    }
+    if (department_id === "unassigned") {
+      baseConditions.push("COALESCE(dv.department_id, e.department_id) IS NULL");
+    } else if (department_id) {
+      params.push(parseInt(department_id, 10));
+      baseConditions.push(`COALESCE(dv.department_id, e.department_id) = $${params.length}`);
+    }
+    if (search && String(search).trim()) {
+      params.push(`%${String(search).trim()}%`);
+      const p = `$${params.length}`;
+      baseConditions.push(
+        `(dv.device_name ILIKE ${p} OR dv.model ILIKE ${p} OR dv.manufacturer ILIKE ${p} OR dv.device_uid ILIKE ${p} OR dv.device_identifier ILIKE ${p} OR e.name ILIKE ${p} OR dv.employee_name ILIKE ${p})`
+      );
+    }
+
+    const listConditions = [...baseConditions];
+    if (status === "online") listConditions.push(MAP_ONLINE_SQL);
+    else if (status === "offline") listConditions.push(`NOT ${MAP_ONLINE_SQL}`);
+
+    // One employee per device (LATERAL ... LIMIT 1) so a device can never appear twice.
+    const fromSql = `
+      FROM devices dv
+      JOIN organizations o ON o.id = dv.organization_id
+      LEFT JOIN LATERAL (
+        SELECT em.id, em.name, em.department_id
+        FROM employees em WHERE em.device_id = dv.id ORDER BY em.id LIMIT 1
+      ) e ON TRUE
+      LEFT JOIN departments d ON d.id = COALESCE(dv.department_id, e.department_id)`;
+
+    // Summary cards: the whole scope + search/department filters, ignoring the status filter
+    // (so picking "Offline" doesn't zero the Online card) and ignoring pagination.
+    const summaryResult = await pool.query(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE ${MAP_ONLINE_SQL})::int AS online,
+              COUNT(*) FILTER (WHERE NOT ${MAP_ONLINE_SQL})::int AS offline,
+              COUNT(*) FILTER (WHERE NOT ${MAP_HAS_LOCATION_SQL})::int AS without_location
+       ${fromSql}
+       WHERE ${baseConditions.join(" AND ")}`,
+      params
+    );
+    const summary = summaryResult.rows[0];
+
+    const matchedResult = await pool.query(
+      `SELECT COUNT(*)::int AS matched ${fromSql} WHERE ${listConditions.join(" AND ")}`,
+      params
+    );
+    const totalMatching = matchedResult.rows[0].matched;
+
+    const listParams = [...params, limit, (page - 1) * limit];
+    const devicesResult = await pool.query(
+      `SELECT dv.id, dv.device_uid, dv.device_identifier, dv.model, dv.manufacturer,
+              COALESCE(NULLIF(TRIM(dv.device_name), ''), CASE
+                WHEN NULLIF(dv.model, '') IS NULL THEN COALESCE(NULLIF(dv.manufacturer, ''), 'Unknown device')
+                WHEN dv.manufacturer IS NOT NULL AND dv.manufacturer <> '' AND dv.model ILIKE dv.manufacturer || '%' THEN dv.model
+                ELSE CONCAT_WS(' ', NULLIF(dv.manufacturer, ''), dv.model)
+              END) AS device_name,
+              dv.organization_id, o.name AS organization_name,
+              d.id AS department_id, d.name AS department_name,
+              COALESCE(e.name, dv.employee_name) AS employee_name,
+              dv.battery_level, dv.last_seen,
+              ${MAP_ONLINE_SQL} AS is_online,
+              ${MAP_HAS_LOCATION_SQL} AS has_location,
+              CASE WHEN ${MAP_HAS_LOCATION_SQL} THEN dv.last_lat END AS lat,
+              CASE WHEN ${MAP_HAS_LOCATION_SQL} THEN dv.last_lng END AS lng,
+              CASE WHEN ${MAP_HAS_LOCATION_SQL} THEN dv.last_location_at END AS location_updated_at,
+              CASE WHEN ${MAP_HAS_LOCATION_SQL} AND dv.last_location_at IS NOT NULL
+                   THEN EXTRACT(EPOCH FROM (NOW() - dv.last_location_at))::bigint END AS location_age_seconds,
+              CASE WHEN dv.last_seen IS NOT NULL
+                   THEN EXTRACT(EPOCH FROM (NOW() - dv.last_seen))::bigint END AS last_seen_age_seconds
+       ${fromSql}
+       WHERE ${listConditions.join(" AND ")}
+       ORDER BY dv.id
+       LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    );
+
+    const devices = devicesResult.rows.map((row) => ({
+      id: row.id,
+      device_uid: row.device_uid,
+      device_identifier: row.device_identifier,
+      device_name: row.device_name,
+      model: row.model,
+      manufacturer: row.manufacturer,
+      organization_id: row.organization_id,
+      organization_name: row.organization_name,
+      department_id: row.department_id,
+      department_name: row.department_name,
+      employee_name: row.employee_name,
+      lat: row.lat,
+      lng: row.lng,
+      has_location: row.has_location,
+      location_updated_at: row.location_updated_at,
+      location_age_seconds: row.location_age_seconds === null ? null : Number(row.location_age_seconds),
+      battery_level: row.battery_level,
+      last_seen: row.last_seen,
+      last_seen_age_seconds: row.last_seen_age_seconds === null ? null : Number(row.last_seen_age_seconds),
+      is_online: row.is_online,
+      status: row.is_online ? "online" : "offline",
+    }));
+
+    // Dropdown data — only on the first page, and only what this caller is allowed to see.
+    let filters;
+    if (page === 1) {
+      const deptParams = [];
+      let deptWhere = "COALESCE(o.status, 'active') <> 'inactive'";
+      if (scopeOrgId) {
+        deptParams.push(scopeOrgId);
+        deptWhere += ` AND d.organization_id = $${deptParams.length}`;
+      }
+      if (isManager) {
+        deptParams.push(managedDeptId || 0);
+        deptWhere += ` AND d.id = $${deptParams.length}`;
+      }
+      const deptResult = await pool.query(
+        `SELECT d.id, d.name, d.organization_id FROM departments d JOIN organizations o ON o.id = d.organization_id WHERE ${deptWhere} ORDER BY d.name`,
+        deptParams
+      );
+      filters = { departments: deptResult.rows };
+      if (isSuperAdmin) {
+        const orgResult = await pool.query("SELECT id, name FROM organizations WHERE COALESCE(status, 'active') <> 'inactive' ORDER BY name");
+        filters.organizations = orgResult.rows;
+      }
+    }
+
+    res.json({
+      generated_at: new Date().toISOString(),
+      online_threshold_seconds: 90,
+      summary,
+      devices,
+      pagination: { page, limit, total_matching: totalMatching, total_pages: Math.max(1, Math.ceil(totalMatching / limit)) },
+      ...(filters ? { filters } : {}),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// GET /api/devices/:device_uid/restrictions   (dashboard — Commands tab)
+// Current on/off state of each restriction the Commands tab can toggle, so
+// every button shows the right action (Block camera <-> Unblock camera).
+// State = the latest command for that restriction that was not failed or
+// cancelled; if none was ever sent, the device's effective policy decides.
+const TOGGLE_PAIRS = {
+  camera: ["block_camera", "unblock_camera", "camera_blocked"],
+  bluetooth: ["block_bluetooth", "unblock_bluetooth", "bluetooth_blocked"],
+  wifi: ["block_wifi", "unblock_wifi", "wifi_restricted"],
+  mobile_data: ["block_mobile_data", "unblock_mobile_data", "mobile_data_blocked"],
+  location: ["block_location", "unblock_location", "location_services_blocked"],
+  kiosk: ["enable_kiosk", "disable_kiosk", "kiosk_mode"],
+  locked: ["lock", "unlock", null],
+};
+
+const POLICY_REFRESHED = new Set(["camera", "bluetooth", "wifi", "mobile_data"]);
+
+router.get("/:device_uid/restrictions", requireAuth, async (req, res) => {
+  try {
+    const { device_uid } = req.params;
+    const params = [device_uid];
+    let orgCondition = "";
+    if (!req.user.is_super_admin) {
+      params.push(req.user.organization_id);
+      orgCondition = "AND dv.organization_id = $2";
+    }
+    const found = await pool.query(
+      `SELECT dv.*, COALESCE(dv.department_id, e.department_id) AS scope_department_id, e.role AS holder_role
+         FROM devices dv LEFT JOIN employees e ON e.device_id = dv.id
+        WHERE dv.device_uid = $1 ${orgCondition}`,
+      params
+    );
+    const device = found.rows[0];
+    if (!device) return res.status(404).json({ error: "Device not found" });
+    if (req.user.role === "DepartmentManager") {
+      const managedDeptId = await getManagedDepartmentId(pool, req.user.id);
+      if (!managedDeptId || device.scope_department_id !== managedDeptId || device.holder_role === "DepartmentManager") {
+        return res.status(404).json({ error: "Device not found" });
+      }
+    }
+
+    // "refresh_policy" makes the agent re-apply camera, Bluetooth, Wi-Fi and
+    // mobile data from the policy, so a refresh newer than the last toggle
+    // means the policy decides those four again.
+    const types = [...Object.values(TOGGLE_PAIRS).flatMap(([on, off]) => [on, off]), "refresh_policy"];
+    const latest = await pool.query(
+      `SELECT DISTINCT ON (command_type) command_type, issued_at, id
+         FROM commands
+        WHERE device_id = $1 AND command_type = ANY($2::text[]) AND status IN ('pending', 'sent', 'executed')
+        ORDER BY command_type, issued_at DESC, id DESC`,
+      [device.id, types]
+    );
+    const lastOf = {};
+    latest.rows.forEach((r) => { lastOf[r.command_type] = r; });
+    const newer = (a, b) => (!b || (a && (new Date(a.issued_at) > new Date(b.issued_at) || (+new Date(a.issued_at) === +new Date(b.issued_at) && a.id > b.id))));
+
+    const effective = mergePolicies(await getDevicePolicies(pool, device.id));
+    const state = {};
+    for (const [key, [on, off, policyFlag]] of Object.entries(TOGGLE_PAIRS)) {
+      const a = lastOf[on];
+      const b = lastOf[off];
+      const refresh = lastOf.refresh_policy;
+      const resetByRefresh = !!(POLICY_REFRESHED.has(key) && refresh && newer(refresh, newer(a, b) ? a : b));
+      if ((a || b) && !resetByRefresh) state[key] = !!newer(a, b);
+      else if (key === "locked") state[key] = !!device.is_locked;
+      else state[key] = !!(effective && effective[policyFlag]);
+    }
+    res.json({ device_uid, state });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -443,6 +777,42 @@ router.get("/:device_uid/current-policy", requireDevice, async (req, res) => {
   }
 });
 
+// GET /api/devices/:device_uid/assigned-policy   (Dashboard-facing, admin auth)
+// The ACTIVE policies currently assigned to the device (newest first) — what the
+// Device Details "Currently assigned policy" panel shows. (/current-policy above
+// is for the Android agent only and needs the device token.)
+router.get("/:device_uid/assigned-policy", requireAuth, async (req, res) => {
+  try {
+    const { device_uid } = req.params;
+    const params = [device_uid];
+    let orgCondition = "";
+    if (!req.user.is_super_admin) {
+      params.push(req.user.organization_id);
+      orgCondition = "AND dv.organization_id = $2";
+    }
+    const found = await pool.query(
+      `SELECT dv.id, COALESCE(dv.department_id, e.department_id) AS scope_department_id, e.role AS holder_role
+         FROM devices dv LEFT JOIN employees e ON e.device_id = dv.id
+        WHERE dv.device_uid = $1 ${orgCondition}`,
+      params
+    );
+    const device = found.rows[0];
+    if (!device) return res.status(404).json({ error: "Device not found" });
+    if (req.user.role === "DepartmentManager") {
+      const managedDeptId = await getManagedDepartmentId(pool, req.user.id);
+      if (!managedDeptId || device.scope_department_id !== managedDeptId || device.holder_role === "DepartmentManager") {
+        return res.status(404).json({ error: "Device not found" });
+      }
+    }
+
+    const active = (await getDevicePolicies(pool, device.id)).reverse(); // newest assignment first
+    res.json({ policies: active, policy: active[0] || null });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
 // GET /api/devices/:device_uid/policy-history   (Dashboard-facing, admin auth)
 // Every policy this device has been assigned, most recent first — the
 // first row is the currently-effective one (same one /current-policy
@@ -458,7 +828,7 @@ router.get("/:device_uid/policy-history", requireAuth, async (req, res) => {
     }
 
     const result = await pool.query(
-      `SELECT p.id, p.name, p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted,
+      `SELECT p.id, p.name, p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted, p.mobile_data_blocked,
               p.usb_transfer_blocked, p.kiosk_mode, dp.assigned_at
        FROM device_policies dp
        JOIN devices d ON dp.device_id = d.id
@@ -534,7 +904,10 @@ router.get("/:device_uid/apps", requireAuth, async (req, res) => {
        ORDER BY da.app_name ASC`,
       [device_uid, req.user.organization_id]
     );
-    res.json(result.rows);
+    // protected: "system" (CyberNest Agent) | "template" (Policy Template app) | null —
+    // protected apps can't be blocked or uninstalled (enforced in /api/commands/send).
+    const protectedPkgs = await getProtectedPackages(pool, req.user.organization_id);
+    res.json(result.rows.map((row) => ({ ...row, protected: protectedPkgs.get(row.package_name) || null })));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -627,7 +1000,7 @@ router.delete("/:device_uid/policy", requireAuth, blockSuperAdmin, async (req, r
 
     await pool.query("DELETE FROM device_policies WHERE device_id = $1", [device.id]);
 
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_policy_unassigned", status: "success", req, details: device_uid });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_policy_unassigned", status: "success", req, details: deviceLabel(device), deviceId: device.id });
     res.json({ message: policy ? `Policy "${allPolicies.map((p) => p.name).join(", ")}" reversed and unassigned` : "No policy was assigned to this device" });
   } catch (err) {
     console.error(err);
@@ -679,7 +1052,7 @@ router.patch("/:device_uid/assign", requireAuth, requireRole("OrganizationAdmin"
     // department-scoping, rather than only resolving it indirectly
     // through the employee link every time.
     await pool.query("UPDATE devices SET department_id = $1, employee_name = $2 WHERE id = $3", [employee.department_id, employee.name, device.id]);
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_assigned", status: "success", req, details: `${device.device_uid} -> employee ${employee_id}` });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_assigned", status: "success", req, details: `${deviceLabel(device)} -> employee ${employee_id}`, deviceId: device.id });
 
     res.json({ message: "Device assigned" });
   } catch (err) {
@@ -700,7 +1073,7 @@ router.patch("/:device_uid/unassign", requireAuth, blockSuperAdmin, async (req, 
 
     await pool.query("UPDATE employees SET device_id = NULL WHERE device_id = $1", [device.id]);
     await pool.query("UPDATE devices SET employee_name = NULL WHERE id = $1", [device.id]);
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_unassigned", status: "success", req, details: device.device_uid });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_unassigned", status: "success", req, details: deviceLabel(device), deviceId: device.id });
 
     res.json({ message: "Device unassigned" });
   } catch (err) {
@@ -732,7 +1105,7 @@ router.delete("/:device_uid", requireAuth, blockSuperAdmin, async (req, res) => 
     );
     await pool.query("DELETE FROM devices WHERE id = $1", [device.id]);
 
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_removed", status: "success", req, details: device_uid });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_removed", status: "success", req, details: deviceLabel(device) });
 
     res.json({ message: "Device removed" });
   } catch (err) {
@@ -784,7 +1157,7 @@ router.post("/:device_uid/geofence", requireAuth, blockSuperAdmin, async (req, r
       }
     }
 
-    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "geofence_set", status: "success", req, details: `${device_uid} — ${radius_meters}m radius` });
+    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "geofence_set", status: "success", req, details: `${deviceLabel(device)} — ${radius_meters}m radius`, deviceId: device.id });
     res.json({ message: "Geofence saved" });
   } catch (err) {
     console.error(err);
@@ -810,7 +1183,7 @@ router.delete("/:device_uid/geofence", requireAuth, blockSuperAdmin, async (req,
       }
     }
 
-    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "geofence_removed", status: "success", req, details: device_uid });
+    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "geofence_removed", status: "success", req, details: deviceLabel(device), deviceId: device.id });
     res.json({ message: "Geofence removed" });
   } catch (err) {
     console.error(err);
