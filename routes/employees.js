@@ -6,6 +6,7 @@ const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId, blockSuperAdmin } = require("../middleware/roles");
 const requireEmployeeAuth = require("../middleware/employeeAuth");
 const logAudit = require("../utils/auditLog");
+const { deviceNameSql } = require("../utils/deviceName");
 const { isEmailVerified, consumeVerification, NOT_VERIFIED_MESSAGE } = require("../utils/emailVerification");
 const admin = require("../config/firebase");
 const { getDevicePolicies, isActive, mergePolicies, pushView, buildCommandsForPolicy, buildUnblockDiff } = require("../utils/policyCommands");
@@ -355,7 +356,7 @@ router.get("/", requireAuth, async (req, res) => {
     params.push(parseInt(limit), offset);
 
     const result = await pool.query(
-      `SELECT e.*, d.name AS department_name, dev.device_uid, dev.model, dev.status AS device_status
+      `SELECT e.*, d.name AS department_name, dev.device_uid, CASE WHEN dev.id IS NOT NULL THEN ${deviceNameSql("dev")} END AS device_name, dev.model, dev.status AS device_status
        FROM employees e
        JOIN departments d ON e.department_id = d.id
        LEFT JOIN devices dev ON e.device_id = dev.id

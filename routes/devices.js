@@ -14,6 +14,7 @@ const { resolveImeiForDevice } = require("../utils/imeiDedupe");
 const { requireDevice, issueNewToken } = require("../middleware/deviceAuth");
 const { installTemplateAppsOnDevice } = require("../utils/policyTemplates");
 const { checkPreApprovedForToken } = require("../utils/preApprovedDevices");
+const { deviceLabel } = require("../utils/deviceName");
 
 const router = express.Router();
 
@@ -44,10 +45,11 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
       return res.status(400).json({ error: "Select a pre-assigned device before generating an enrollment QR code" });
     }
     if (!/^\d+$/.test(String(pre_approved_device_id))) return res.status(400).json({ error: "Pre-assigned device not found" });
-    const pa = await pool.query("SELECT id, status FROM pre_approved_devices WHERE id = $1 AND org_id = $2", [pre_approved_device_id, req.user.organization_id]);
+    const pa = await pool.query("SELECT id, status, device_name FROM pre_approved_devices WHERE id = $1 AND org_id = $2", [pre_approved_device_id, req.user.organization_id]);
     if (!pa.rows[0]) return res.status(400).json({ error: "Pre-assigned device not found" });
     if (pa.rows[0].status !== "available") return res.status(409).json({ error: "This pre-assigned device is already enrolled" });
     const preApprovedId = pa.rows[0].id;
+    const deviceName = pa.rows[0].device_name;
 
     let expiryHours = 24;
     if (enrollment_profile_id) {
@@ -64,9 +66,9 @@ router.post("/generate-token", requireAuth, requireRole("OrganizationAdmin"), as
     const tokenExpiresAt = new Date(Date.now() + expiryHours * 60 * 60 * 1000);
 
     const result = await pool.query(
-      `INSERT INTO devices (device_uid, employee_name, status, organization_id, enrollment_profile_id, token_expires_at, department_id, pre_approved_device_id)
-       VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7) RETURNING *`,
-      [device_uid, employee_name || null, req.user.organization_id, enrollment_profile_id || null, tokenExpiresAt, resolvedDepartmentId, preApprovedId]
+      `INSERT INTO devices (device_uid, employee_name, status, organization_id, enrollment_profile_id, token_expires_at, department_id, pre_approved_device_id, device_name)
+       VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [device_uid, employee_name || null, req.user.organization_id, enrollment_profile_id || null, tokenExpiresAt, resolvedDepartmentId, preApprovedId, deviceName]
     );
 
     res.status(201).json({ message: "Enrollment token generated", device: result.rows[0] });
@@ -106,6 +108,9 @@ router.post("/confirm", async (req, res) => {
       return res.status(409).json({ error: "This enrollment code has already been used" });
     }
 
+    // Name assigned through Pre-Approved Devices (kept as-is for legacy devices).
+    let assignedName = pendingDevice.device_name || null;
+
     // Pre-approved company device: the scanning phone's Serial Number (and IMEI,
     // when the admin registered one) must match, otherwise enrollment is refused
     // and the pre-approved device stays available.
@@ -120,6 +125,7 @@ router.post("/confirm", async (req, res) => {
         });
         return res.status(check.status).json({ error: check.error });
       }
+      assignedName = check.record.device_name;
       // Claim it atomically — two phones racing with QR codes for the same record can't both win.
       const claimed = await pool.query(
         `UPDATE pre_approved_devices SET status = 'enrolled', enrolled_device_id = $1, enrolled_at = NOW()
@@ -135,17 +141,18 @@ router.post("/confirm", async (req, res) => {
       `UPDATE devices
        SET imei = COALESCE($1, imei), model = $2, android_version = $3, fcm_token = $4,
            status = 'online', last_seen = NOW(),
-           serial_number = COALESCE($6, serial_number), imei2 = COALESCE($7, imei2)
+           serial_number = COALESCE($6, serial_number), imei2 = COALESCE($7, imei2),
+           device_name = $8
        WHERE device_uid = $5 RETURNING *`,
       [cleanImei(imei), model, android_version, fcm_token, device_uid,
-       serial_number ? String(serial_number).trim().slice(0, 64) : null, cleanImei(imei2)]
+       serial_number ? String(serial_number).trim().slice(0, 64) : null, cleanImei(imei2), assignedName]
     );
 
     const device = result.rows[0];
     // The device's own secret — returned once, in the body and in the
     // X-Device-Token-Issued header. Only its hash is stored.
     const deviceToken = await issueNewToken(device.id, res);
-    await logAudit({ organizationId: device.organization_id, action: "device_enrollment_confirm", status: "success", req, details: device_uid });
+    await logAudit({ organizationId: device.organization_id, action: "device_enrollment_confirm", status: "success", req, details: deviceLabel(device), deviceId: device.id });
 
     // Admin notification bell: tell the Organization Admin, once, that enrollment
     // completed (de-duplicated on device id). Never breaks the enrollment response.
@@ -158,7 +165,7 @@ router.post("/confirm", async (req, res) => {
       await notifyDeviceEnrolled({
         organizationId: device.organization_id,
         deviceId: device.id,
-        deviceName: device.model || device_uid,
+        deviceName: deviceLabel(device),
         deviceUid: device.device_uid,
         employeeName: device.employee_name,
         departmentName,
@@ -239,7 +246,7 @@ router.get("/", requireAuth, async (req, res) => {
 
     if (search) {
       params.push(`%${search}%`);
-      conditions.push(`(dv.employee_name ILIKE $${params.length} OR dv.device_uid ILIKE $${params.length} OR dv.model ILIKE $${params.length} OR dv.imei ILIKE $${params.length} OR e.name ILIKE $${params.length} OR d.name ILIKE $${params.length})`);
+      conditions.push(`(dv.device_name ILIKE $${params.length} OR dv.employee_name ILIKE $${params.length} OR dv.device_uid ILIKE $${params.length} OR dv.model ILIKE $${params.length} OR dv.imei ILIKE $${params.length} OR e.name ILIKE $${params.length} OR d.name ILIKE $${params.length})`);
     }
     if (req.user.role === "DepartmentManager") {
       // The device held by a Department Manager is managed by the Organization Admin only.
@@ -282,7 +289,7 @@ router.get("/", requireAuth, async (req, res) => {
     else if (status === "pending") conditions.push("dv.status = 'pending'");
 
     let orderBy = "dv.enrolled_at DESC";
-    if (sort === "name") orderBy = "dv.employee_name ASC";
+    if (sort === "name") orderBy = "dv.device_name ASC NULLS LAST, dv.employee_name ASC";
     else if (sort === "battery") orderBy = "dv.battery_level DESC NULLS LAST";
     else if (sort === "android_version") orderBy = "dv.android_version ASC";
     else if (sort === "last_sync") orderBy = "dv.last_seen DESC NULLS LAST";
@@ -458,7 +465,7 @@ router.get("/map", requireAuth, requireDeviceMapAccess, async (req, res) => {
       params.push(`%${String(search).trim()}%`);
       const p = `$${params.length}`;
       baseConditions.push(
-        `(dv.model ILIKE ${p} OR dv.manufacturer ILIKE ${p} OR dv.device_uid ILIKE ${p} OR dv.device_identifier ILIKE ${p} OR e.name ILIKE ${p} OR dv.employee_name ILIKE ${p})`
+        `(dv.device_name ILIKE ${p} OR dv.model ILIKE ${p} OR dv.manufacturer ILIKE ${p} OR dv.device_uid ILIKE ${p} OR dv.device_identifier ILIKE ${p} OR e.name ILIKE ${p} OR dv.employee_name ILIKE ${p})`
       );
     }
 
@@ -498,11 +505,11 @@ router.get("/map", requireAuth, requireDeviceMapAccess, async (req, res) => {
     const listParams = [...params, limit, (page - 1) * limit];
     const devicesResult = await pool.query(
       `SELECT dv.id, dv.device_uid, dv.device_identifier, dv.model, dv.manufacturer,
-              CASE
+              COALESCE(NULLIF(TRIM(dv.device_name), ''), CASE
                 WHEN NULLIF(dv.model, '') IS NULL THEN COALESCE(NULLIF(dv.manufacturer, ''), 'Unknown device')
                 WHEN dv.manufacturer IS NOT NULL AND dv.manufacturer <> '' AND dv.model ILIKE dv.manufacturer || '%' THEN dv.model
                 ELSE CONCAT_WS(' ', NULLIF(dv.manufacturer, ''), dv.model)
-              END AS device_name,
+              END) AS device_name,
               dv.organization_id, o.name AS organization_name,
               d.id AS department_id, d.name AS department_name,
               COALESCE(e.name, dv.employee_name) AS employee_name,
@@ -953,7 +960,7 @@ router.delete("/:device_uid/policy", requireAuth, blockSuperAdmin, async (req, r
 
     await pool.query("DELETE FROM device_policies WHERE device_id = $1", [device.id]);
 
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_policy_unassigned", status: "success", req, details: device_uid });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_policy_unassigned", status: "success", req, details: deviceLabel(device), deviceId: device.id });
     res.json({ message: policy ? `Policy "${allPolicies.map((p) => p.name).join(", ")}" reversed and unassigned` : "No policy was assigned to this device" });
   } catch (err) {
     console.error(err);
@@ -1005,7 +1012,7 @@ router.patch("/:device_uid/assign", requireAuth, requireRole("OrganizationAdmin"
     // department-scoping, rather than only resolving it indirectly
     // through the employee link every time.
     await pool.query("UPDATE devices SET department_id = $1, employee_name = $2 WHERE id = $3", [employee.department_id, employee.name, device.id]);
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_assigned", status: "success", req, details: `${device.device_uid} -> employee ${employee_id}` });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_assigned", status: "success", req, details: `${deviceLabel(device)} -> employee ${employee_id}`, deviceId: device.id });
 
     res.json({ message: "Device assigned" });
   } catch (err) {
@@ -1026,7 +1033,7 @@ router.patch("/:device_uid/unassign", requireAuth, blockSuperAdmin, async (req, 
 
     await pool.query("UPDATE employees SET device_id = NULL WHERE device_id = $1", [device.id]);
     await pool.query("UPDATE devices SET employee_name = NULL WHERE id = $1", [device.id]);
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_unassigned", status: "success", req, details: device.device_uid });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_unassigned", status: "success", req, details: deviceLabel(device), deviceId: device.id });
 
     res.json({ message: "Device unassigned" });
   } catch (err) {
@@ -1058,7 +1065,7 @@ router.delete("/:device_uid", requireAuth, blockSuperAdmin, async (req, res) => 
     );
     await pool.query("DELETE FROM devices WHERE id = $1", [device.id]);
 
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_removed", status: "success", req, details: device_uid });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_removed", status: "success", req, details: deviceLabel(device) });
 
     res.json({ message: "Device removed" });
   } catch (err) {
@@ -1110,7 +1117,7 @@ router.post("/:device_uid/geofence", requireAuth, blockSuperAdmin, async (req, r
       }
     }
 
-    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "geofence_set", status: "success", req, details: `${device_uid} — ${radius_meters}m radius` });
+    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "geofence_set", status: "success", req, details: `${deviceLabel(device)} — ${radius_meters}m radius`, deviceId: device.id });
     res.json({ message: "Geofence saved" });
   } catch (err) {
     console.error(err);
@@ -1136,7 +1143,7 @@ router.delete("/:device_uid/geofence", requireAuth, blockSuperAdmin, async (req,
       }
     }
 
-    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "geofence_removed", status: "success", req, details: device_uid });
+    await logAudit({ userId: req.user.id, organizationId: req.user.organization_id, action: "geofence_removed", status: "success", req, details: deviceLabel(device), deviceId: device.id });
     res.json({ message: "Geofence removed" });
   } catch (err) {
     console.error(err);

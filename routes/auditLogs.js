@@ -2,6 +2,7 @@ const express = require("express");
 const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
 const { CRITICAL_ACTIONS } = require("../utils/criticalActions");
+const { deviceNameSql, replaceDeviceUidsWithNames } = require("../utils/deviceName");
 
 const router = express.Router();
 
@@ -39,7 +40,10 @@ router.get("/", requireAuth, async (req, res) => {
 
     if (search) {
       params.push(`%${search}%`);
-      conditions.push(`(al.action ILIKE $${params.length} OR al.details ILIKE $${params.length} OR u.name ILIKE $${params.length})`);
+      // Also matches older events that name a device only by its device_uid.
+      conditions.push(`(al.action ILIKE $${params.length} OR al.details ILIKE $${params.length} OR u.name ILIKE $${params.length}
+        OR EXISTS (SELECT 1 FROM devices sd WHERE sd.organization_id = al.organization_id AND sd.device_name ILIKE $${params.length}
+                   AND (sd.id = al.device_id OR POSITION(sd.device_uid IN COALESCE(al.details, '')) > 0)))`);
     }
     if (status) {
       params.push(status);
@@ -80,11 +84,13 @@ router.get("/", requireAuth, async (req, res) => {
     const result = await pool.query(
       `SELECT al.*, u.name AS user_name, u.email AS user_email,
               COALESCE(r.name, u.role) AS role,
-              dept.name AS department_name
+              dept.name AS department_name,
+              CASE WHEN adv.id IS NOT NULL THEN ${deviceNameSql("adv")} END AS device_name
        FROM audit_logs al
        LEFT JOIN users u ON al.user_id = u.id
        LEFT JOIN roles r ON u.role_id = r.id
        LEFT JOIN departments dept ON dept.manager_id = u.id
+       LEFT JOIN devices adv ON adv.id = al.device_id
        WHERE ${conditions.join(" AND ")}
        ORDER BY al.created_at DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -94,6 +100,7 @@ router.get("/", requireAuth, async (req, res) => {
     let rows = result.rows.map((r) => ({ ...r, module: moduleForAction(r.action) }));
     if (moduleFilter) rows = rows.filter((r) => r.module === moduleFilter);
     rows = rows.slice(0, parseInt(limit));
+    await replaceDeviceUidsWithNames(pool, rows, { organizationId: orgId });
 
     const countResult = await pool.query(
       `SELECT COUNT(*) FROM audit_logs al

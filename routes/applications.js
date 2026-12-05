@@ -11,6 +11,7 @@ const requireRole = require("../middleware/roles");
 // (Department Managers and the Super Admin can only view).
 const orgAdminOnly = requireRole("OrganizationAdmin");
 const logAudit = require("../utils/auditLog");
+const { deviceLabel, deviceNameSql } = require("../utils/deviceName");
 const { readApkInfo } = require("../utils/apkInfo");
 
 const router = express.Router();
@@ -385,7 +386,7 @@ async function pushInstall(application, pkg, device, userId, req, { force = fals
     await admin.messaging().send(message);
     await pool.query("UPDATE commands SET status = 'sent' WHERE id = $1", [commandLog.rows[0].id]);
     await recordAssignment(application.id, device.id, userId);
-    await logAudit({ userId, organizationId: pkg.organization_id, action: "app_install_pushed", status: "success", req, details: `${pkg.app_name} -> ${device.device_uid}` });
+    await logAudit({ userId, organizationId: pkg.organization_id, action: "app_install_pushed", status: "success", req, details: `${pkg.app_name} -> ${deviceLabel(device)}`, deviceId: device.id });
     return { ok: true, command_id: commandLog.rows[0].id };
   } catch (err) {
     await pool.query("UPDATE commands SET status = 'failed', error_message = $1 WHERE id = $2", [err.message, commandLog.rows[0].id]);
@@ -479,7 +480,7 @@ router.get("/:id/assignments", requireAuth, async (req, res) => {
       return res.status(404).json({ error: "Application not found" });
     }
     const result = await pool.query(
-      `SELECT dv.device_uid, dv.model, COALESCE(e.name, dv.employee_name) AS employee_name,
+      `SELECT dv.device_uid, ${deviceNameSql("dv")} AS device_name, dv.model, COALESCE(e.name, dv.employee_name) AS employee_name,
               COALESCE(dv.department_id, e.department_id) AS department_id, dept.name AS department_name,
               MIN(aa.assigned_at) AS assigned_at,
               EXISTS (SELECT 1 FROM device_apps da WHERE da.device_id = dv.id AND da.package_name = $2) AS installed
@@ -488,8 +489,8 @@ router.get("/:id/assignments", requireAuth, async (req, res) => {
        LEFT JOIN employees e ON e.device_id = dv.id
        LEFT JOIN departments dept ON dept.id = COALESCE(dv.department_id, e.department_id)
        WHERE aa.application_id = $1
-       GROUP BY dv.id, dv.device_uid, dv.model, e.name, dv.employee_name, dv.department_id, e.department_id, dept.name
-       ORDER BY dept.name NULLS LAST, dv.model`,
+       GROUP BY dv.id, dv.device_uid, dv.device_name, dv.model, e.name, dv.employee_name, dv.department_id, e.department_id, dept.name
+       ORDER BY dept.name NULLS LAST, 2`,
       [id, app.package_name]
     );
     res.json(result.rows);
@@ -667,7 +668,7 @@ router.post("/:id/install", requireAuth, orgAdminOnly, async (req, res) => {
 
     const result = await pushInstall(application, pkg, device, req.user.id, req, { force: true });
     if (!result.ok) return res.status(result.code).json({ error: result.error });
-    res.json({ message: `Install command sent to ${device.model || device.device_uid}`, command_id: result.command_id });
+    res.json({ message: `Install command sent to ${deviceLabel(device)}`, command_id: result.command_id });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -682,7 +683,7 @@ router.get("/packages/installs", requireAuth, async (req, res) => {
     const result = await pool.query(
       `SELECT ai.id, ai.installed_at,
               ap.app_name, ap.package_name, ap.version_name,
-              dv.device_uid, dv.model AS device_model,
+              dv.device_uid, ${deviceNameSql("dv")} AS device_name, dv.model AS device_model,
               u.name AS installed_by_name
        FROM app_installs ai
        JOIN app_packages ap ON ai.app_package_id = ap.id

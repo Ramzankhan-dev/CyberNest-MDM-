@@ -6,6 +6,7 @@ const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId } = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
 const computeStatus = require("../utils/computeCompliance");
+const { deviceLabel, deviceNameSql } = require("../utils/deviceName");
 
 const router = express.Router();
 
@@ -31,7 +32,7 @@ router.get("/", requireAuth, async (req, res) => {
     // and disabled policies are ignored. Devices that never enrolled (pending) are left out.
     const result = await pool.query(
       `SELECT DISTINCT ON (dv.id)
-              dv.id, dv.device_uid, dv.model, dv.last_seen, dv.employee_name,
+              dv.id, dv.device_uid, ${deviceNameSql("dv")} AS device_name, dv.model, dv.last_seen, dv.employee_name,
               e.name AS assigned_employee_name, e.role AS employee_role, dept.id AS department_id, dept.name AS department_name,
               pol.policy_id, pol.policy_name, pol.policy_version, pol.assigned_at
        FROM devices dv
@@ -74,7 +75,7 @@ router.get("/", requireAuth, async (req, res) => {
       if (req.user.role === "DepartmentManager" && device.employee_role === "DepartmentManager") continue;
       if (search) {
         const s = search.toLowerCase();
-        const haystack = `${device.model} ${device.device_uid} ${device.assigned_employee_name || device.employee_name || ""}`.toLowerCase();
+        const haystack = `${device.device_name} ${device.model} ${device.device_uid} ${device.assigned_employee_name || device.employee_name || ""}`.toLowerCase();
         if (!haystack.includes(s)) continue;
       }
       rows.push({ ...device, compliance_status: complianceStatus });
@@ -199,7 +200,7 @@ router.post("/sync", requireAuth, requireRole("OrganizationAdmin", "DepartmentMa
       return res.status(502).json({ error: "Unable to synchronize" });
     }
 
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "compliance_force_sync", status: "success", req, details: device_uid });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "compliance_force_sync", status: "success", req, details: deviceLabel(device), deviceId: device.id });
     res.json({ message: "Sync requested" });
   } catch (err) {
     console.error(err);

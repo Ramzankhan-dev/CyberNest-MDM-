@@ -8,11 +8,12 @@ file once, in order: `031_add_security_hardening.sql` (before deploying the
 security update), then `032_drop_api_keys.sql` (after deploying the backend
 that no longer uses API keys), then `033_add_policy_templates.sql` (before
 deploying the Policy Templates update), then `034_add_pre_approved_devices.sql`
-(before deploying the Pre-Approved Devices update). Every script uses `IF NOT EXISTS` /
+(before deploying the Pre-Approved Devices update), then `035_unique_device_name.sql`
+(before deploying the unique Device Name update). Every script uses `IF NOT EXISTS` /
 `IF EXISTS`, so running one twice is harmless.
 
 ## New / empty database
-Run the numbered files **in order**: `001_…` → `034_…`.
+Run the numbered files **in order**: `001_…` → `035_…`.
 This order was checked on a fresh PostgreSQL 16 database: every file runs
 once, top to bottom, without errors.
 

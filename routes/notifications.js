@@ -7,6 +7,7 @@ const { getManagedDepartmentId } = require("../middleware/roles");
 
 const canSend = requireRole("OrganizationAdmin", "DepartmentManager");
 const logAudit = require("../utils/auditLog");
+const { deviceNameSql, replaceDeviceUidsWithNames } = require("../utils/deviceName");
 
 const router = express.Router();
 
@@ -280,7 +281,8 @@ router.get("/", requireAuth, async (req, res) => {
 
     if (search) {
       params.push(`%${search}%`);
-      conditions.push(`(n.title ILIKE $${params.length} OR n.message ILIKE $${params.length})`);
+      conditions.push(`(n.title ILIKE $${params.length} OR n.message ILIKE $${params.length}
+        OR EXISTS (SELECT 1 FROM devices sd WHERE sd.device_uid = n.target_device_uid AND sd.organization_id = n.organization_id AND sd.device_name ILIKE $${params.length}))`);
     }
     if (notification_type) {
       params.push(notification_type);
@@ -300,8 +302,11 @@ router.get("/", requireAuth, async (req, res) => {
     params.push(parseInt(limit), offset);
 
     const result = await pool.query(
-      `SELECT n.*, dep.name AS department_name FROM notifications n
+      `SELECT n.*, dep.name AS department_name,
+              CASE WHEN tdv.id IS NOT NULL THEN ${deviceNameSql("tdv")} END AS target_device_name
+       FROM notifications n
        LEFT JOIN departments dep ON n.target_department_id = dep.id
+       LEFT JOIN devices tdv ON tdv.device_uid = n.target_device_uid AND tdv.organization_id = n.organization_id
        WHERE ${conditions.join(" AND ")}
        ORDER BY COALESCE(n.scheduled_at, n.sent_at) DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -353,6 +358,7 @@ router.get("/requests", requireAuth, async (req, res) => {
     } else {
       return res.json({ requests: [] });
     }
+    await replaceDeviceUidsWithNames(pool, result.rows, { organizationId: req.user.organization_id });
     res.json({ requests: result.rows.map((r) => ({ ...r, type: DEVICE_REQUEST_LABELS[r.action] })) });
   } catch (err) {
     console.error(err);

@@ -5,6 +5,7 @@ const requireAuth = require("../middleware/auth");
 const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId, blockSuperAdmin } = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
+const { deviceLabel, deviceNameSql } = require("../utils/deviceName");
 const { tokenMatchesDevice } = require("../middleware/deviceAuth");
 
 const router = express.Router();
@@ -57,7 +58,7 @@ async function dispatchCommand(device, commandType, issuedBy, packageName, req) 
     // confirms it actually locked/unlocked (see POST /:id/ack). Otherwise an
     // offline phone would show as "Locked" on the dashboard while it isn't.
 
-    await logAudit({ userId: issuedBy, organizationId: device.organization_id, action: `command_${commandType}`, status: "success", req, details: `Device ${device.device_uid}` });
+    await logAudit({ userId: issuedBy, organizationId: device.organization_id, action: `command_${commandType}`, status: "success", req, details: `Device ${deviceLabel(device)}`, deviceId: device.id });
     return updated.rows[0];
   } catch (err) {
     // FR-12: record the failure reason instead of leaving it stuck as pending
@@ -243,7 +244,7 @@ router.post("/:id/retry", requireAuth, blockSuperAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const original = await pool.query(
-      `SELECT c.*, d.device_uid, d.fcm_token, d.organization_id AS device_org_id FROM commands c
+      `SELECT c.*, d.device_uid, d.device_name, d.model, d.fcm_token, d.organization_id AS device_org_id FROM commands c
        JOIN devices d ON c.device_id = d.id
        WHERE c.id = $1 AND d.organization_id = $2`,
       [id, req.user.organization_id]
@@ -254,7 +255,7 @@ router.post("/:id/retry", requireAuth, blockSuperAdmin, async (req, res) => {
     if (cmd.status !== "failed") return res.status(409).json({ error: "Only failed commands can be retried" });
     if (!cmd.fcm_token) return res.status(400).json({ error: "This device has no FCM token yet" });
 
-    const device = { id: cmd.device_id, device_uid: cmd.device_uid, fcm_token: cmd.fcm_token, organization_id: cmd.device_org_id };
+    const device = { id: cmd.device_id, device_uid: cmd.device_uid, device_name: cmd.device_name, model: cmd.model, fcm_token: cmd.fcm_token, organization_id: cmd.device_org_id };
     const newCommand = await dispatchCommand(device, cmd.command_type, req.user.id, null, req);
     await pool.query("UPDATE commands SET retry_of = $1 WHERE id = $2", [cmd.id, newCommand.id]);
 
@@ -271,7 +272,7 @@ router.post("/:id/resend", requireAuth, blockSuperAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const original = await pool.query(
-      `SELECT c.*, d.device_uid, d.fcm_token, d.organization_id AS device_org_id FROM commands c
+      `SELECT c.*, d.device_uid, d.device_name, d.model, d.fcm_token, d.organization_id AS device_org_id FROM commands c
        JOIN devices d ON c.device_id = d.id
        WHERE c.id = $1 AND d.organization_id = $2`,
       [id, req.user.organization_id]
@@ -285,7 +286,7 @@ router.post("/:id/resend", requireAuth, blockSuperAdmin, async (req, res) => {
     }
     if (!cmd.fcm_token) return res.status(400).json({ error: "This device has no FCM token yet" });
 
-    const device = { id: cmd.device_id, device_uid: cmd.device_uid, fcm_token: cmd.fcm_token, organization_id: cmd.device_org_id };
+    const device = { id: cmd.device_id, device_uid: cmd.device_uid, device_name: cmd.device_name, model: cmd.model, fcm_token: cmd.fcm_token, organization_id: cmd.device_org_id };
     const newCommand = await dispatchCommand(device, cmd.command_type, req.user.id, null, req);
     await pool.query("UPDATE commands SET retry_of = $1 WHERE id = $2", [cmd.id, newCommand.id]);
 
@@ -333,7 +334,7 @@ router.get("/", requireAuth, async (req, res) => {
     }
     if (search) {
       params.push(`%${search}%`);
-      conditions.push(`(d.employee_name ILIKE $${params.length} OR d.device_uid ILIKE $${params.length} OR c.command_type ILIKE $${params.length})`);
+      conditions.push(`(d.device_name ILIKE $${params.length} OR d.employee_name ILIKE $${params.length} OR d.device_uid ILIKE $${params.length} OR c.command_type ILIKE $${params.length})`);
     }
     if (date_from) {
       params.push(date_from);
@@ -350,7 +351,7 @@ router.get("/", requireAuth, async (req, res) => {
 
     const result = await pool.query(
       `SELECT c.id, c.command_type, c.status, c.issued_at, c.executed_at, c.error_message, c.retry_of,
-              d.device_uid, d.employee_name, e.name AS employee_full_name, u.name AS admin_name
+              d.device_uid, ${deviceNameSql("d")} AS device_name, d.employee_name, e.name AS employee_full_name, u.name AS admin_name
        FROM commands c
        JOIN devices d ON c.device_id = d.id
        LEFT JOIN employees e ON e.device_id = d.id
@@ -383,7 +384,7 @@ router.get("/:device_uid", requireAuth, async (req, res) => {
   try {
     const { device_uid } = req.params;
     const result = await pool.query(
-      `SELECT c.*, d.id AS device_row_id FROM commands c
+      `SELECT c.*, ${deviceNameSql("d")} AS device_name, d.id AS device_row_id FROM commands c
        JOIN devices d ON c.device_id = d.id
        WHERE d.device_uid = $1 AND d.organization_id = $2
        ORDER BY c.issued_at DESC`,

@@ -4,6 +4,7 @@ const requireAuth = require("../middleware/auth");
 const logAudit = require("../utils/auditLog");
 
 const { CRITICAL_ACTIONS } = require("../utils/criticalActions");
+const { deviceLabel, deviceNameSql } = require("../utils/deviceName");
 
 const router = express.Router();
 
@@ -273,7 +274,7 @@ router.get("/activity", requireAuth, async (req, res) => {
       // Manager sees only commands for their own department's devices.
       const managedDeptId = (await pool.query("SELECT id FROM departments WHERE manager_id = $1", [req.user.id])).rows[0]?.id || 0;
       const scoped = await pool.query(
-        `SELECT c.id, c.command_type, c.status, c.issued_at, dv.employee_name, dv.device_uid
+        `SELECT c.id, c.command_type, c.status, c.issued_at, dv.employee_name, dv.device_uid, ${deviceNameSql("dv")} AS device_name
          FROM commands c JOIN devices dv ON c.device_id = dv.id
          LEFT JOIN employees e ON e.device_id = dv.id
          WHERE dv.organization_id = $1 AND COALESCE(dv.department_id, e.department_id) = $2 AND NOT EXISTS (SELECT 1 FROM employees mgr_e WHERE mgr_e.device_id = dv.id AND mgr_e.role = 'DepartmentManager')
@@ -283,7 +284,7 @@ router.get("/activity", requireAuth, async (req, res) => {
       return res.json(scoped.rows);
     }
     const result = await pool.query(
-      `SELECT c.id, c.command_type, c.status, c.issued_at, d.employee_name, d.device_uid
+      `SELECT c.id, c.command_type, c.status, c.issued_at, d.employee_name, d.device_uid, ${deviceNameSql("d")} AS device_name
        FROM commands c JOIN devices d ON c.device_id = d.id
        WHERE d.organization_id = $1 ORDER BY c.issued_at DESC LIMIT 20`,
       [req.user.organization_id]
@@ -332,7 +333,7 @@ router.get("/alerts", requireAuth, async (req, res) => {
     const alerts = [];
 
     devices.forEach((d) => {
-      const name = d.employee_name || d.device_uid;
+      const name = deviceLabel(d);
       if (d.battery_level != null && d.battery_level < 15) {
         alerts.push({ type: "battery_low", device: name, message: `Battery at ${d.battery_level}%` });
       }
@@ -356,7 +357,7 @@ router.get("/alerts", requireAuth, async (req, res) => {
 router.get("/commands", requireAuth, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT c.*, d.employee_name, d.device_uid FROM commands c
+      `SELECT c.*, d.employee_name, d.device_uid, ${deviceNameSql("d")} AS device_name FROM commands c
        JOIN devices d ON c.device_id = d.id
        WHERE d.organization_id = $1 AND c.status = 'sent'
        ORDER BY c.issued_at DESC LIMIT 20`,
@@ -380,7 +381,8 @@ router.get("/search", requireAuth, async (req, res) => {
     const like = `%${q}%`;
 
     const devices = await pool.query(
-      "SELECT device_uid, employee_name, model FROM devices WHERE organization_id = $1 AND (employee_name ILIKE $2 OR device_uid ILIKE $2 OR model ILIKE $2) LIMIT 5",
+      `SELECT device_uid, ${deviceNameSql("devices")} AS device_name, employee_name, model FROM devices
+       WHERE organization_id = $1 AND (device_name ILIKE $2 OR employee_name ILIKE $2 OR device_uid ILIKE $2 OR model ILIKE $2) LIMIT 5`,
       [orgId, like]
     );
     const employees = await pool.query(

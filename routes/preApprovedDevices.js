@@ -12,6 +12,28 @@ const router = express.Router();
 router.use(requireAuth, blockSuperAdmin, requireRole("OrganizationAdmin"));
 
 const MAX_CSV_ROWS = 1000;
+const NAME_EXISTS = "This name already exists";
+
+// Device Name is unique inside the organization (case-insensitive, trimmed).
+// Also checked against enrolled devices that keep a name after their
+// pre-approved record was deleted.
+async function nameExists(orgId, deviceName) {
+  const r = await pool.query(
+    `SELECT 1 FROM pre_approved_devices WHERE org_id = $1 AND LOWER(TRIM(device_name)) = LOWER(TRIM($2))
+     UNION ALL
+     SELECT 1 FROM devices WHERE organization_id = $1 AND pre_approved_device_id IS NULL
+       AND LOWER(TRIM(device_name)) = LOWER(TRIM($2))
+     LIMIT 1`,
+    [orgId, deviceName]
+  );
+  return r.rows.length > 0;
+}
+
+// Message for a unique-index violation on insert.
+function uniqueViolationMessage(err) {
+  if (err && err.constraint === "uq_pre_approved_devices_name") return NAME_EXISTS;
+  return "This Serial Number or IMEI is already registered";
+}
 
 // Duplicate check inside the organization (serial is case-insensitive).
 async function findDuplicate(orgId, { serial_number, imei }) {
@@ -67,6 +89,7 @@ router.post("/", async (req, res) => {
     if (error) return res.status(400).json({ error });
     const orgId = req.user.organization_id;
 
+    if (await nameExists(orgId, values.device_name)) return res.status(409).json({ error: NAME_EXISTS });
     const dup = await findDuplicate(orgId, values);
     if (dup) return res.status(409).json({ error: dup });
 
@@ -78,29 +101,52 @@ router.post("/", async (req, res) => {
     await logAudit({ userId: req.user.id, organizationId: orgId, action: "pre_approved_device_added", status: "success", req, details: values.device_name });
     res.status(201).json({ message: `${values.device_name} added`, device: result.rows[0] });
   } catch (err) {
-    if (err.code === "23505") return res.status(409).json({ error: "This Serial Number or IMEI is already registered" });
+    if (err.code === "23505") return res.status(409).json({ error: uniqueViolationMessage(err) });
     console.error(err);
     res.status(500).json({ error: "Server error" });
   }
 });
 
-// POST /api/pre-approved-devices/import   { csv: "device_name,serial_number,imei\n..." }
+// Rows sent by the dashboard after reading an Excel file (.xlsx / .xls):
+// an array of rows, each an array of cell values. Returns null if malformed.
+function normalizeSheetRows(rows) {
+  if (!Array.isArray(rows)) return null;
+  const out = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length > 50) return null;
+    out.push(row.map((cell) => (cell === null || cell === undefined ? "" : String(cell))));
+  }
+  return out.filter((r) => r.some((v) => v.trim() !== ""));
+}
+
+// POST /api/pre-approved-devices/import
+//   { csv: "device_name,serial_number,imei\n..." }          (.csv file)
+//   { rows: [["device_name","serial_number","imei"], ...] }   (.xlsx / .xls file, read by the dashboard)
 // Valid rows are imported; every rejected row is reported with its line number.
 router.post("/import", async (req, res) => {
   try {
-    const rows = parseCsv((req.body && req.body.csv) || "");
-    if (rows.length === 0) return res.status(400).json({ error: "The CSV file is empty" });
+    const body = req.body || {};
+    let rows;
+    if (body.rows !== undefined) {
+      rows = normalizeSheetRows(body.rows);
+      if (!rows) return res.status(400).json({ error: "Could not read the spreadsheet rows" });
+    } else {
+      rows = parseCsv(body.csv || "");
+    }
+    if (rows.length === 0) return res.status(400).json({ error: "The file is empty" });
 
     const header = rows[0].map((h) => String(h).trim().toLowerCase());
     const col = { device_name: header.indexOf("device_name"), serial_number: header.indexOf("serial_number"), imei: header.indexOf("imei") };
     if (col.device_name < 0 || col.serial_number < 0) {
-      return res.status(400).json({ error: "The first row must be the header: device_name,serial_number,imei" });
+      return res.status(400).json({ error: "The first row must be the header: device_name,serial_number,imei (missing column: " +
+        [col.device_name < 0 ? "device_name" : null, col.serial_number < 0 ? "serial_number" : null].filter(Boolean).join(", ") + ")" });
     }
     const dataRows = rows.slice(1);
-    if (dataRows.length === 0) return res.status(400).json({ error: "The CSV file has no device rows" });
+    if (dataRows.length === 0) return res.status(400).json({ error: "The file has no device rows" });
     if (dataRows.length > MAX_CSV_ROWS) return res.status(400).json({ error: `At most ${MAX_CSV_ROWS} devices per file` });
 
     const orgId = req.user.organization_id;
+    const seenNames = new Map();
     const seenSerials = new Map();
     const seenImeis = new Map();
     const results = [];
@@ -118,6 +164,11 @@ router.post("/import", async (req, res) => {
       const { values, error } = validateEntry(entry);
       if (error) { results.push({ line, device_name: label, status: "error", message: error }); continue; }
 
+      const nameKey = values.device_name.toLowerCase();
+      if (seenNames.has(nameKey)) {
+        results.push({ line, device_name: label, status: "error", message: `Duplicate Device Name — same as line ${seenNames.get(nameKey)}` });
+        continue;
+      }
       const serialKey = values.serial_number.toUpperCase();
       if (seenSerials.has(serialKey)) {
         results.push({ line, device_name: label, status: "error", message: `Duplicate Serial Number — same as line ${seenSerials.get(serialKey)}` });
@@ -127,9 +178,14 @@ router.post("/import", async (req, res) => {
         results.push({ line, device_name: label, status: "error", message: `Duplicate IMEI — same as line ${seenImeis.get(values.imei)}` });
         continue;
       }
+      seenNames.set(nameKey, line);
       seenSerials.set(serialKey, line);
       if (values.imei) seenImeis.set(values.imei, line);
 
+      if (await nameExists(orgId, values.device_name)) {
+        results.push({ line, device_name: label, status: "error", message: NAME_EXISTS });
+        continue;
+      }
       const dup = await findDuplicate(orgId, values);
       if (dup) { results.push({ line, device_name: label, status: "error", message: dup }); continue; }
 
@@ -143,7 +199,7 @@ router.post("/import", async (req, res) => {
         results.push({ line, device_name: values.device_name, status: "imported", message: "Imported" });
       } catch (insertErr) {
         if (insertErr.code !== "23505") throw insertErr;
-        results.push({ line, device_name: label, status: "error", message: "This Serial Number or IMEI is already registered" });
+        results.push({ line, device_name: label, status: "error", message: uniqueViolationMessage(insertErr) });
       }
     }
 

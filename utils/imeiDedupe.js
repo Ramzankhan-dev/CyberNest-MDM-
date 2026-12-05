@@ -58,10 +58,11 @@ async function mergeIntoExisting(pool, keep, dupe, imei) {
          imei = $8,
          status = 'online',
          last_seen = NOW(),
-         device_token_hash = $10
+         device_token_hash = $10,
+         device_name = COALESCE($11, device_name)
        WHERE id = $9 RETURNING *`,
       // The phone keeps using the device token it got for the new enrollment.
-      [dupe.device_uid, dupe.fcm_token, dupe.model, dupe.android_version, dupe.enrollment_profile_id, dupe.department_id, employeeName || null, imei, keep.id, dupe.device_token_hash || null]
+      [dupe.device_uid, dupe.fcm_token, dupe.model, dupe.android_version, dupe.enrollment_profile_id, dupe.department_id, employeeName || null, imei, keep.id, dupe.device_token_hash || null, dupe.device_name || null]
     );
     await client.query("COMMIT");
     return { action: "merged", device: updated.rows[0], previousUid: keep.device_uid };

@@ -5,6 +5,7 @@ const requireAuth = require("../middleware/auth");
 const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId, blockSuperAdmin } = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
+const { deviceLabel } = require("../utils/deviceName");
 const {
   mergePolicies, getDevicePolicies, getAssignedPolicies, isActive, pushView,
   buildCommandsForPolicy, buildUnblockDiff,
@@ -275,7 +276,7 @@ router.patch("/:id/status", requireAuth, blockSuperAdmin, orgAdminOnly, ownPolic
           }
           devicesUpdated++;
         } catch (e) {
-          console.error(`Policy ${status}: failed to update device ${device.device_uid}:`, e.message);
+          console.error(`Policy ${status}: failed to update device ${deviceLabel(device)} (${device.device_uid}):`, e.message);
         }
       }
     }
@@ -427,9 +428,9 @@ router.post("/:id/assign", requireAuth, requireRole("OrganizationAdmin", "Depart
 
     await pool.query(`DELETE FROM device_policies WHERE device_id = $1 AND policy_id = $2`, [device.id, policy.id]);
     await pool.query(`INSERT INTO device_policies (device_id, policy_id) VALUES ($1, $2)`, [device.id, policy.id]);
-    await logAudit({ userId: req.user.id, organizationId: policy.organization_id, action: "policy_assigned", status: "success", req, details: `${policy.name} -> ${device_uid}` });
+    await logAudit({ userId: req.user.id, organizationId: policy.organization_id, action: "policy_assigned", status: "success", req, details: `${policy.name} -> ${deviceLabel(device)}`, deviceId: device.id });
 
-    res.json({ message: `Policy "${policy.name}" applied`, commands_sent: commands.map((c) => c.type) });
+    res.json({ message: `Policy "${policy.name}" applied to ${deviceLabel(device)}`, commands_sent: commands.map((c) => c.type) });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error", details: err.message });

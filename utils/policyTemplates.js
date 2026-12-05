@@ -1,6 +1,7 @@
 const pool = require("../config/db");
 const admin = require("../config/firebase");
 const logAudit = require("./auditLog");
+const { deviceLabel } = require("./deviceName");
 
 // Super Admin Policy Templates — keeps every organization's Applications in
 // step with the template assigned to it.
@@ -301,7 +302,7 @@ async function installTemplateAppsOnDevice(device, req, { inProgressMinutes = 10
   if (tplApps.length > 0) {
     await logAudit({
       organizationId: device.organization_id, action: "template_apps_enrollment_install", status: "success", req,
-      details: `${device.device_uid} — ${sent}/${tplApps.length} template app install(s) sent`, deviceId: device.id,
+      details: `${deviceLabel(device)} — ${sent}/${tplApps.length} template app install(s) sent`, deviceId: device.id,
     });
   }
   return { installs_sent: sent, apps: tplApps.length };

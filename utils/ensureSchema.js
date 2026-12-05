@@ -11,6 +11,10 @@ const STATEMENTS = [
   `ALTER TABLE policies ADD COLUMN IF NOT EXISTS mobile_data_blocked BOOLEAN DEFAULT FALSE`,
   // Live Chat "last seen"
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMP`,
+  // Device Name from Pre-Approved Devices + device link on audit events
+  // (unique indexes and backfill: migrations/035_unique_device_name.sql)
+  `ALTER TABLE devices ADD COLUMN IF NOT EXISTS device_name VARCHAR(100)`,
+  `ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS device_id INT`,
   // Admin notification bell
   `CREATE TABLE IF NOT EXISTS admin_notifications (
      id SERIAL PRIMARY KEY,

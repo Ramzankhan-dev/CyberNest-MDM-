@@ -13,6 +13,7 @@ const applicationsRouter = require("./applications");
 
 const { requireDevice } = require("../middleware/deviceAuth");
 const { installTemplateAppsOnDevice } = require("../utils/policyTemplates");
+const { deviceLabel } = require("../utils/deviceName");
 
 const router = express.Router();
 
@@ -39,7 +40,7 @@ router.get("/dashboard", async (req, res) => {
 
   try {
     const result = await pool.query(
-      `SELECT dv.id, dv.device_uid, dv.model, dv.android_version, dv.last_seen,
+      `SELECT dv.id, dv.device_uid, dv.device_name, dv.model, dv.android_version, dv.last_seen,
               org.name AS organization_name,
               ep.name AS enrollment_profile_name,
               e.name AS employee_name,
@@ -76,6 +77,7 @@ router.get("/dashboard", async (req, res) => {
       employee_name: device.employee_name || null,
       department_name: device.department_name || null,
       device_model: device.model || "Unknown Device",
+      device_name: deviceLabel(device),
       android_version: device.android_version || null,
       enrollment_profile_name: device.enrollment_profile_name || null,
       compliance_status: complianceStatus,
@@ -107,7 +109,7 @@ router.post("/provisioning/verify", async (req, res) => {
 
   try {
     const result = await pool.query(
-      `SELECT dv.device_uid, dv.model, dv.fcm_token, dv.enrolled_at,
+      `SELECT dv.device_uid, dv.device_name, dv.model, dv.fcm_token, dv.enrolled_at,
               org.name AS organization_name,
               ep.name AS enrollment_profile_name
        FROM devices dv
@@ -128,7 +130,7 @@ router.post("/provisioning/verify", async (req, res) => {
     res.json({
       verified: true,
       organization_name: device.organization_name || "Unknown Organization",
-      device_name: device.model || "Unknown Device",
+      device_name: device.device_name || device.model || "Unknown Device",
       enrollment_profile_name: device.enrollment_profile_name || null,
     });
   } catch (err) {
@@ -525,7 +527,7 @@ router.post("/unenroll-request", async (req, res) => {
   if (!device_uid) return res.status(400).json({ error: "device_uid is required" });
 
   try {
-    const deviceResult = await pool.query("SELECT id, organization_id, model, device_uid, employee_name FROM devices WHERE device_uid = $1", [device_uid]);
+    const deviceResult = await pool.query("SELECT id, organization_id, device_name, model, device_uid, employee_name FROM devices WHERE device_uid = $1", [device_uid]);
     const device = deviceResult.rows[0];
     if (!device) return res.status(404).json({ error: "Device not found" });
 
@@ -535,14 +537,14 @@ router.post("/unenroll-request", async (req, res) => {
       status: "success",
       req,
       deviceId: device.id,
-      details: `${device.model || device_uid}${reason ? " — " + reason : ""}`,
+      details: `${deviceLabel(device)}${reason ? " — " + reason : ""}`,
     });
 
     // Admin notification bell: unenrollment request waiting for review. Best-effort.
     await notifyUnenrollRequest({
       organizationId: device.organization_id,
       deviceId: device.id,
-      deviceName: device.model || device_uid,
+      deviceName: deviceLabel(device),
       employeeName: device.employee_name,
       requestRef: auditId ? `UR-${auditId}` : null,
       reason,
@@ -605,7 +607,7 @@ router.post("/support/tickets", async (req, res) => {
   if (!description || !description.trim()) return res.status(400).json({ error: "Please describe the issue" });
 
   try {
-    const deviceResult = await pool.query("SELECT id, organization_id, model, employee_name FROM devices WHERE device_uid = $1", [device_uid]);
+    const deviceResult = await pool.query("SELECT id, organization_id, device_name, model, device_uid, employee_name FROM devices WHERE device_uid = $1", [device_uid]);
     const device = deviceResult.rows[0];
     if (!device) return res.status(404).json({ error: "Device not found" });
 
@@ -624,7 +626,7 @@ router.post("/support/tickets", async (req, res) => {
       status: "success",
       req,
       deviceId: device.id,
-      details: `${ticketNumber} (${device.model || device_uid}): ${description.trim().slice(0, 100)}`,
+      details: `${ticketNumber} (${deviceLabel(device)}): ${description.trim().slice(0, 100)}`,
     });
 
     // Admin notification bell: new support ticket. Best-effort — the ticket is already saved.
@@ -633,7 +635,7 @@ router.post("/support/tickets", async (req, res) => {
       ticketId,
       ticketNumber,
       deviceId: device.id,
-      deviceName: device.model || device_uid,
+      deviceName: deviceLabel(device),
       employeeName: device.employee_name,
       description: description.trim(),
     });
@@ -761,7 +763,7 @@ router.post("/geofence-alert", async (req, res) => {
 
   try {
     const deviceResult = await pool.query(
-      `SELECT dv.id, dv.organization_id, dv.model, dv.device_uid, dept.name AS department_name
+      `SELECT dv.id, dv.organization_id, dv.device_name, dv.model, dv.device_uid, dept.name AS department_name
          FROM devices dv LEFT JOIN departments dept ON dept.id = dv.department_id
         WHERE dv.device_uid = $1`,
       [device_uid]
@@ -785,14 +787,15 @@ router.post("/geofence-alert", async (req, res) => {
       action: "geofence_exit",
       status: "success",
       req,
-      details: `${device.model || device_uid} left its assigned area`,
+      deviceId: device.id,
+      details: `${deviceLabel(device)} left its assigned area`,
     });
 
     // Admin notification bell: geofence exit. Best-effort — the alert row is already saved.
     await notifyGeofenceViolation({
       organizationId: device.organization_id,
       deviceId: device.id,
-      deviceName: device.model || device_uid,
+      deviceName: deviceLabel(device),
       deviceUid: device.device_uid,
       departmentName: device.department_name,
       lat,

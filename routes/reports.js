@@ -3,6 +3,7 @@ const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
 const requireSuperAdmin = require("../middleware/superAdmin");
 const { criticalActionsSql, categorySql } = require("../utils/criticalActions");
+const { deviceNameSql, replaceDeviceUidsWithNames } = require("../utils/deviceName");
 
 const router = express.Router();
 
@@ -130,7 +131,7 @@ router.get("/security", async (req, res) => {
   try {
     const result = await pool.query(
       `WITH ${DEVICE_CTE}
-       SELECT o.name AS organization, d.device_uid, d.model, d.employee_name,
+       SELECT o.name AS organization, ${deviceNameSql("d")} AS device_name, d.device_uid, d.model, d.employee_name,
               d.is_rooted, d.compliance_status, d.battery_level, d.last_seen
        FROM dev d
        JOIN organizations o ON o.id = d.organization_id
@@ -170,7 +171,7 @@ router.get("/activity", async (req, res) => {
        LIMIT ${clampLimit(req.query.limit, 1000)}`,
       params
     );
-    res.json({ rows: result.rows });
+    res.json({ rows: await replaceDeviceUidsWithNames(pool, result.rows) });
   } catch (err) { fail(res, err); }
 });
 
@@ -267,7 +268,7 @@ router.get("/security-events", async (req, res) => {
     const suspended = await pool.query(
       "SELECT id, name, code FROM organizations WHERE status = 'suspended' ORDER BY name"
     );
-    res.json({ rows: events.rows, suspended_organizations: suspended.rows });
+    res.json({ rows: await replaceDeviceUidsWithNames(pool, events.rows), suspended_organizations: suspended.rows });
   } catch (err) { fail(res, err); }
 });
 
@@ -281,7 +282,7 @@ router.get("/inactive", async (req, res) => {
     days = Math.min(days, 365);
 
     const devices = await pool.query(
-      `SELECT o.name AS organization, dv.device_uid, dv.model, dv.employee_name, dv.last_seen,
+      `SELECT o.name AS organization, ${deviceNameSql("dv")} AS device_name, dv.device_uid, dv.model, dv.employee_name, dv.last_seen,
               CASE WHEN dv.last_seen IS NULL THEN NULL
                    ELSE FLOOR(EXTRACT(EPOCH FROM (NOW() - dv.last_seen)) / 86400)::int END AS days_inactive
        FROM devices dv
@@ -352,6 +353,7 @@ const ENTITIES = {
     orderBy: "o.name, d.device_uid",
     columns: {
       organization: ["Organization", "o.name"],
+      device_name: ["Device Name", deviceNameSql("d")],
       device_uid: ["Device UID", "d.device_uid"],
       model: ["Model", "d.model"],
       manufacturer: ["Manufacturer", "d.manufacturer"],
@@ -366,7 +368,7 @@ const ENTITIES = {
       last_seen: ["Last seen", "d.last_seen"],
       enrolled_at: ["Enrolled", "d.enrolled_at"],
     },
-    defaultColumns: ["organization", "device_uid", "model", "connectivity", "compliance_status", "last_seen"],
+    defaultColumns: ["organization", "device_name", "device_uid", "model", "connectivity", "compliance_status", "last_seen"],
     filters: {
       connectivity: { label: "Online/Offline", expr: "CASE WHEN d.status = 'pending' THEN 'pending' WHEN d.is_online THEN 'online' ELSE 'offline' END", options: ["online", "offline", "pending"] },
       compliance_status: { label: "Compliance", expr: "d.compliance_status", options: ["Compliant", "Non-Compliant", "Pending Sync", "Policy Failed", "Unknown"] },
@@ -526,6 +528,7 @@ router.post("/custom", async (req, res) => {
       LIMIT ${limit + 1}`;
 
     const result = await pool.query(sql, params);
+    if (keys.includes("details")) await replaceDeviceUidsWithNames(pool, result.rows);
     const truncated = result.rows.length > limit;
     res.json({
       columns: keys.map((k) => ({ key: k, label: def.columns[k][0] })),

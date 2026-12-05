@@ -3,6 +3,7 @@ const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
 const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId } = require("../middleware/roles");
+const { deviceNameSql, replaceDeviceUidsWithNames } = require("../utils/deviceName");
 
 const router = express.Router();
 
@@ -40,6 +41,7 @@ const ENTITIES = {
     columns: {
       employee_name: ["Employee", "COALESCE(e.name, dv.employee_name)"],
       department: ["Department", "dep.name"],
+      device_name: ["Device Name", deviceNameSql("dv")],
       device_uid: ["Device UID", "dv.device_uid"],
       model: ["Model", "dv.model"],
       manufacturer: ["Manufacturer", "dv.manufacturer"],
@@ -55,7 +57,7 @@ const ENTITIES = {
       last_seen: ["Last seen", "dv.last_seen"],
       enrolled_at: ["Enrolled", "dv.enrolled_at"],
     },
-    defaultColumns: ["employee_name", "department", "device_uid", "model", "connectivity", "battery_level", "last_seen"],
+    defaultColumns: ["employee_name", "department", "device_name", "device_uid", "model", "connectivity", "battery_level", "last_seen"],
     filters: {
       connectivity: { label: "Online/Offline", expr: CONNECTIVITY, options: ["online", "offline", "pending"] },
       is_rooted: { label: "Rooted", expr: "COALESCE(dv.is_rooted, FALSE)", options: ["true", "false"] },
@@ -82,7 +84,7 @@ const ENTITIES = {
       phone_number: ["Phone", "e.phone_number"],
       designation: ["Designation", "e.designation"],
       status: ["Status", "e.status"],
-      device: ["Device", "COALESCE(dv.model, dv.device_uid, 'Unassigned')"],
+      device: ["Device", `CASE WHEN dv.id IS NULL THEN 'Unassigned' ELSE ${deviceNameSql("dv")} END`],
       created_at: ["Added", "e.created_at"],
     },
     defaultColumns: ["name", "employee_code", "department", "email", "status", "device"],
@@ -106,11 +108,12 @@ const ENTITIES = {
       issued_at: ["Time", "c.issued_at"],
       issued_by: ["Issued by", "u.name"],
       command_type: ["Command", "c.command_type"],
+      device_name: ["Device Name", deviceNameSql("dv")],
       device: ["Device", "COALESCE(e.name, dv.employee_name, dv.device_uid)"],
       status: ["Status", "c.status"],
       error_message: ["Error", "c.error_message"],
     },
-    defaultColumns: ["issued_at", "issued_by", "command_type", "device", "status"],
+    defaultColumns: ["issued_at", "issued_by", "command_type", "device_name", "device", "status"],
     filters: {
       status: { label: "Status", expr: "c.status", options: ["pending", "sent", "executed", "failed", "cancelled"] },
       command_type: { label: "Command contains", expr: "c.command_type" },
@@ -288,6 +291,7 @@ router.post("/custom", async (req, res) => {
       `SELECT ${select} FROM ${def.from} WHERE ${conditions.join(" AND ")} ORDER BY ${def.orderBy} LIMIT ${limit + 1}`,
       params
     );
+    if (keys.includes("details")) await replaceDeviceUidsWithNames(pool, result.rows, { organizationId: req.user.organization_id });
     res.json({
       columns: keys.map((k) => ({ key: k, label: def.columns[k][0] })),
       rows: result.rows.slice(0, limit),
