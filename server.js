@@ -1,4 +1,5 @@
 const express = require("express");
+const http = require("http");
 const cors = require("cors");
 require("dotenv").config();
 
@@ -7,6 +8,7 @@ const deviceRoutes = require("./routes/devices");
 const commandRoutes = require("./routes/commands");
 const policyRoutes = require("./routes/policies");
 const notificationRoutes = require("./routes/notifications");
+const adminNotificationRoutes = require("./routes/adminNotifications");
 const organizationRoutes = require("./routes/organizations");
 const departmentRoutes = require("./routes/departments");
 const employeeRoutes = require("./routes/employees");
@@ -22,6 +24,10 @@ const managerReportRoutes = require("./routes/managerReports");
 const emailVerificationRoutes = require("./routes/emailVerification");
 const policyTemplateRoutes = require("./routes/policyTemplates");
 const preApprovedDeviceRoutes = require("./routes/preApprovedDevices");
+const chatRoutes = require("./routes/chat");
+const aiSupportRoutes = require("./routes/aiSupport");
+const { initChatSocket } = require("./realtime/chatSocket");
+const ensureSchema = require("./utils/ensureSchema");
 
 const app = express();
 
@@ -73,6 +79,7 @@ app.use("/api/devices", deviceRoutes);
 app.use("/api/commands", commandRoutes);
 app.use("/api/policies", policyRoutes);
 app.use("/api/notifications", notificationRoutes);
+app.use("/api/admin-notifications", adminNotificationRoutes);
 app.use("/api/organizations", organizationRoutes);
 app.use("/api/departments", departmentRoutes);
 app.use("/api/employees", employeeRoutes);
@@ -88,10 +95,16 @@ app.use("/api/manager-reports", managerReportRoutes);
 app.use("/api/email-verification", emailVerificationRoutes);
 app.use("/api/policy-templates", policyTemplateRoutes);
 app.use("/api/pre-approved-devices", preApprovedDeviceRoutes);
+app.use("/api/chat", chatRoutes);
+app.use("/api/ai-support", aiSupportRoutes);
 
 const PORT = process.env.PORT || 5000;
 if (require.main === module) {
-  app.listen(PORT, () => {
+  // One HTTP server serves both Express and the Socket.IO Live Chat gateway.
+  const server = http.createServer(app);
+  initChatSocket(server);
+  ensureSchema(); // creates missing chat / notification / AI tables (idempotent)
+  server.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
     // Deliver any scheduled notification that became due while the server was asleep.
     notificationRoutes.processDueNotifications();

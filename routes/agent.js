@@ -1,6 +1,11 @@
 const express = require("express");
 const pool = require("../config/db");
 const logAudit = require("../utils/auditLog");
+const {
+  notifySupportTicket,
+  notifyUnenrollRequest,
+  notifyGeofenceViolation,
+} = require("../utils/adminNotifications");
 const computeStatus = require("../utils/computeCompliance");
 const { getEffectivePolicyByUid } = require("../utils/policyCommands");
 
@@ -519,17 +524,27 @@ router.post("/unenroll-request", async (req, res) => {
   if (!device_uid) return res.status(400).json({ error: "device_uid is required" });
 
   try {
-    const deviceResult = await pool.query("SELECT id, organization_id, model FROM devices WHERE device_uid = $1", [device_uid]);
+    const deviceResult = await pool.query("SELECT id, organization_id, model, device_uid, employee_name FROM devices WHERE device_uid = $1", [device_uid]);
     const device = deviceResult.rows[0];
     if (!device) return res.status(404).json({ error: "Device not found" });
 
-    await logAudit({
+    const auditId = await logAudit({
       organizationId: device.organization_id,
       action: "device_unenroll_requested",
       status: "success",
       req,
       deviceId: device.id,
       details: `${device.model || device_uid}${reason ? " — " + reason : ""}`,
+    });
+
+    // Admin notification bell: unenrollment request waiting for review. Best-effort.
+    await notifyUnenrollRequest({
+      organizationId: device.organization_id,
+      deviceId: device.id,
+      deviceName: device.model || device_uid,
+      employeeName: device.employee_name,
+      requestRef: auditId ? `UR-${auditId}` : null,
+      reason,
     });
 
     res.json({ message: "Unenroll request sent to your administrator" });
@@ -589,7 +604,7 @@ router.post("/support/tickets", async (req, res) => {
   if (!description || !description.trim()) return res.status(400).json({ error: "Please describe the issue" });
 
   try {
-    const deviceResult = await pool.query("SELECT id, organization_id, model FROM devices WHERE device_uid = $1", [device_uid]);
+    const deviceResult = await pool.query("SELECT id, organization_id, model, employee_name FROM devices WHERE device_uid = $1", [device_uid]);
     const device = deviceResult.rows[0];
     if (!device) return res.status(404).json({ error: "Device not found" });
 
@@ -609,6 +624,17 @@ router.post("/support/tickets", async (req, res) => {
       req,
       deviceId: device.id,
       details: `${ticketNumber} (${device.model || device_uid}): ${description.trim().slice(0, 100)}`,
+    });
+
+    // Admin notification bell: new support ticket. Best-effort — the ticket is already saved.
+    await notifySupportTicket({
+      organizationId: device.organization_id,
+      ticketId,
+      ticketNumber,
+      deviceId: device.id,
+      deviceName: device.model || device_uid,
+      employeeName: device.employee_name,
+      description: description.trim(),
     });
 
     res.json({ ticket_number: ticketNumber, message: "Support request submitted" });
@@ -733,7 +759,12 @@ router.post("/geofence-alert", async (req, res) => {
   if (!device_uid) return res.status(400).json({ error: "device_uid is required" });
 
   try {
-    const deviceResult = await pool.query("SELECT id, organization_id, model FROM devices WHERE device_uid = $1", [device_uid]);
+    const deviceResult = await pool.query(
+      `SELECT dv.id, dv.organization_id, dv.model, dv.device_uid, dept.name AS department_name
+         FROM devices dv LEFT JOIN departments dept ON dept.id = dv.department_id
+        WHERE dv.device_uid = $1`,
+      [device_uid]
+    );
     const device = deviceResult.rows[0];
     if (!device) return res.status(404).json({ error: "Device not found" });
 
@@ -754,6 +785,17 @@ router.post("/geofence-alert", async (req, res) => {
       status: "success",
       req,
       details: `${device.model || device_uid} left its assigned area`,
+    });
+
+    // Admin notification bell: geofence exit. Best-effort — the alert row is already saved.
+    await notifyGeofenceViolation({
+      organizationId: device.organization_id,
+      deviceId: device.id,
+      deviceName: device.model || device_uid,
+      deviceUid: device.device_uid,
+      departmentName: device.department_name,
+      lat,
+      lng,
     });
 
     res.json({ message: "Alert recorded" });

@@ -6,6 +6,7 @@ const requireRole = require("../middleware/roles");
 const { getManagedDepartmentId, blockSuperAdmin } = require("../middleware/roles");
 
 const logAudit = require("../utils/auditLog");
+const { notifyDeviceEnrolled } = require("../utils/adminNotifications");
 const admin = require("../config/firebase");
 const { getDevicePolicies, mergePolicies, pushView, buildCommandsForPolicy, buildUnblockDiff, getEffectivePolicyByUid } = require("../utils/policyCommands");
 const { cleanImei } = require("../utils/imei");
@@ -145,6 +146,26 @@ router.post("/confirm", async (req, res) => {
     // X-Device-Token-Issued header. Only its hash is stored.
     const deviceToken = await issueNewToken(device.id, res);
     await logAudit({ organizationId: device.organization_id, action: "device_enrollment_confirm", status: "success", req, details: device_uid });
+
+    // Admin notification bell: tell the Organization Admin, once, that enrollment
+    // completed (de-duplicated on device id). Never breaks the enrollment response.
+    try {
+      let departmentName = null;
+      if (device.department_id) {
+        const dept = await pool.query("SELECT name FROM departments WHERE id = $1", [device.department_id]);
+        departmentName = dept.rows[0]?.name || null;
+      }
+      await notifyDeviceEnrolled({
+        organizationId: device.organization_id,
+        deviceId: device.id,
+        deviceName: device.model || device_uid,
+        deviceUid: device.device_uid,
+        employeeName: device.employee_name,
+        departmentName,
+      });
+    } catch (notifyErr) {
+      console.error("Device enrollment notification failed:", notifyErr.message);
+    }
 
     // Top priority: the organization's Policy Template apps are assigned (Locked)
     // and their silent installs are pushed before anything else is sent.
@@ -326,6 +347,236 @@ router.get("/stats", requireAuth, async (req, res) => {
       pending_enrollment: parseInt(pending.rows[0].count),
       locked_devices: parseInt(lockedCount.rows[0].count),
       policy_violations: parseInt(rooted.rows[0].count),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/devices/map   (Super Admin, Organization Admin, Department Manager)
+//
+// Feeds the dashboard's "Device Map" page: every registered device the caller
+// may see, with its last-known GPS fix, plus summary counts and the data for
+// the filter dropdowns.
+//
+// Reuses existing data only — no new tables or columns:
+//   * location  -> devices.last_lat / last_lng / last_location_at
+//                  (written by POST /api/agent/location after a "locate_device"
+//                   command, and by POST /api/agent/geofence-alert)
+//   * status    -> devices.last_seen (written by the 30 s heartbeat). Online =
+//                  heartbeat within the last 90 s, exactly like GET /api/devices.
+//                  Status is NEVER derived from whether a GPS fix exists.
+//   * employee / department -> same joins GET /api/devices already uses.
+//
+// Tenant isolation is enforced here, not in the frontend:
+//   * Organization Admin -> always their own JWT's organization_id; any
+//     organization_id sent in the query string is ignored.
+//   * Super Admin        -> every organization; organization_id is only an
+//     optional narrowing filter.
+//   * Department Manager -> only the department they manage (looked up from
+//     their own user id, never from the request); department_id in the query
+//     is ignored. Devices held by a Department Manager stay Organization-Admin-
+//     only, same rule as GET /api/devices.
+//   * Anyone else -> 403.
+// ---------------------------------------------------------------------------
+const MAP_ONLINE_SQL = "(dv.last_seen IS NOT NULL AND dv.last_seen > NOW() - INTERVAL '90 seconds')";
+const MAP_HAS_LOCATION_SQL =
+  "(dv.last_lat IS NOT NULL AND dv.last_lng IS NOT NULL AND dv.last_lat BETWEEN -90 AND 90 AND dv.last_lng BETWEEN -180 AND 180)";
+const MAP_MAX_PAGE_SIZE = 1000;
+
+function requireDeviceMapAccess(req, res, next) {
+  if (req.user && (req.user.is_super_admin === true || req.user.role === "OrganizationAdmin" || req.user.role === "DepartmentManager")) return next();
+  return res.status(403).json({ error: "You don't have permission to view the device map" });
+}
+
+router.get("/map", requireAuth, requireDeviceMapAccess, async (req, res) => {
+  try {
+    const isSuperAdmin = req.user.is_super_admin === true;
+    const isManager = !isSuperAdmin && req.user.role === "DepartmentManager";
+    const { search, status, organization_id } = req.query;
+    // A Department Manager's department comes from the database, not from the request.
+    const department_id = isManager ? undefined : req.query.department_id;
+
+    const page = req.query.page === undefined ? 1 : Number(req.query.page);
+    const limit = req.query.limit === undefined ? MAP_MAX_PAGE_SIZE : Number(req.query.limit);
+    if (!Number.isInteger(page) || page < 1) return res.status(400).json({ error: "page must be a positive integer" });
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAP_MAX_PAGE_SIZE) {
+      return res.status(400).json({ error: `limit must be between 1 and ${MAP_MAX_PAGE_SIZE}` });
+    }
+    if (status && !["all", "online", "offline"].includes(status)) {
+      return res.status(400).json({ error: "status must be all, online or offline" });
+    }
+    if (department_id && department_id !== "unassigned" && !/^\d+$/.test(String(department_id))) {
+      return res.status(400).json({ error: "department_id must be a number or 'unassigned'" });
+    }
+
+    // Scope: the organization comes from the verified token for an Organization Admin.
+    let scopeOrgId = null;
+    if (isSuperAdmin) {
+      if (organization_id) {
+        if (!/^\d+$/.test(String(organization_id))) return res.status(400).json({ error: "organization_id must be a number" });
+        scopeOrgId = parseInt(organization_id, 10);
+      }
+    } else {
+      scopeOrgId = req.user.organization_id;
+      if (!scopeOrgId) return res.status(403).json({ error: "Your account is not linked to an organization" });
+    }
+
+    // Conditions shared by the summary counts and the device list.
+    // Pending rows are unused enrollment tokens (no phone has enrolled yet), so they are not devices.
+    const baseConditions = [
+      "COALESCE(dv.status, '') <> 'pending'",
+      "COALESCE(o.status, 'active') <> 'inactive'", // deleted organizations stay hidden, as everywhere else
+    ];
+    const params = [];
+    if (scopeOrgId) {
+      params.push(scopeOrgId);
+      baseConditions.push(`dv.organization_id = $${params.length}`);
+    }
+    let managedDeptId = null;
+    if (isManager) {
+      managedDeptId = await getManagedDepartmentId(pool, req.user.id);
+      if (managedDeptId) {
+        params.push(managedDeptId);
+        baseConditions.push(`COALESCE(dv.department_id, e.department_id) = $${params.length}`);
+        // The device held by a Department Manager is managed by the Organization Admin only.
+        baseConditions.push("NOT EXISTS (SELECT 1 FROM employees mgr_e WHERE mgr_e.device_id = dv.id AND mgr_e.role = 'DepartmentManager')");
+      } else {
+        baseConditions.push("1 = 0"); // not managing any department yet — nothing to show
+      }
+    }
+    if (department_id === "unassigned") {
+      baseConditions.push("COALESCE(dv.department_id, e.department_id) IS NULL");
+    } else if (department_id) {
+      params.push(parseInt(department_id, 10));
+      baseConditions.push(`COALESCE(dv.department_id, e.department_id) = $${params.length}`);
+    }
+    if (search && String(search).trim()) {
+      params.push(`%${String(search).trim()}%`);
+      const p = `$${params.length}`;
+      baseConditions.push(
+        `(dv.model ILIKE ${p} OR dv.manufacturer ILIKE ${p} OR dv.device_uid ILIKE ${p} OR dv.device_identifier ILIKE ${p} OR e.name ILIKE ${p} OR dv.employee_name ILIKE ${p})`
+      );
+    }
+
+    const listConditions = [...baseConditions];
+    if (status === "online") listConditions.push(MAP_ONLINE_SQL);
+    else if (status === "offline") listConditions.push(`NOT ${MAP_ONLINE_SQL}`);
+
+    // One employee per device (LATERAL ... LIMIT 1) so a device can never appear twice.
+    const fromSql = `
+      FROM devices dv
+      JOIN organizations o ON o.id = dv.organization_id
+      LEFT JOIN LATERAL (
+        SELECT em.id, em.name, em.department_id
+        FROM employees em WHERE em.device_id = dv.id ORDER BY em.id LIMIT 1
+      ) e ON TRUE
+      LEFT JOIN departments d ON d.id = COALESCE(dv.department_id, e.department_id)`;
+
+    // Summary cards: the whole scope + search/department filters, ignoring the status filter
+    // (so picking "Offline" doesn't zero the Online card) and ignoring pagination.
+    const summaryResult = await pool.query(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE ${MAP_ONLINE_SQL})::int AS online,
+              COUNT(*) FILTER (WHERE NOT ${MAP_ONLINE_SQL})::int AS offline,
+              COUNT(*) FILTER (WHERE NOT ${MAP_HAS_LOCATION_SQL})::int AS without_location
+       ${fromSql}
+       WHERE ${baseConditions.join(" AND ")}`,
+      params
+    );
+    const summary = summaryResult.rows[0];
+
+    const matchedResult = await pool.query(
+      `SELECT COUNT(*)::int AS matched ${fromSql} WHERE ${listConditions.join(" AND ")}`,
+      params
+    );
+    const totalMatching = matchedResult.rows[0].matched;
+
+    const listParams = [...params, limit, (page - 1) * limit];
+    const devicesResult = await pool.query(
+      `SELECT dv.id, dv.device_uid, dv.device_identifier, dv.model, dv.manufacturer,
+              CASE
+                WHEN NULLIF(dv.model, '') IS NULL THEN COALESCE(NULLIF(dv.manufacturer, ''), 'Unknown device')
+                WHEN dv.manufacturer IS NOT NULL AND dv.manufacturer <> '' AND dv.model ILIKE dv.manufacturer || '%' THEN dv.model
+                ELSE CONCAT_WS(' ', NULLIF(dv.manufacturer, ''), dv.model)
+              END AS device_name,
+              dv.organization_id, o.name AS organization_name,
+              d.id AS department_id, d.name AS department_name,
+              COALESCE(e.name, dv.employee_name) AS employee_name,
+              dv.battery_level, dv.last_seen,
+              ${MAP_ONLINE_SQL} AS is_online,
+              ${MAP_HAS_LOCATION_SQL} AS has_location,
+              CASE WHEN ${MAP_HAS_LOCATION_SQL} THEN dv.last_lat END AS lat,
+              CASE WHEN ${MAP_HAS_LOCATION_SQL} THEN dv.last_lng END AS lng,
+              CASE WHEN ${MAP_HAS_LOCATION_SQL} THEN dv.last_location_at END AS location_updated_at,
+              CASE WHEN ${MAP_HAS_LOCATION_SQL} AND dv.last_location_at IS NOT NULL
+                   THEN EXTRACT(EPOCH FROM (NOW() - dv.last_location_at))::bigint END AS location_age_seconds,
+              CASE WHEN dv.last_seen IS NOT NULL
+                   THEN EXTRACT(EPOCH FROM (NOW() - dv.last_seen))::bigint END AS last_seen_age_seconds
+       ${fromSql}
+       WHERE ${listConditions.join(" AND ")}
+       ORDER BY dv.id
+       LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    );
+
+    const devices = devicesResult.rows.map((row) => ({
+      id: row.id,
+      device_uid: row.device_uid,
+      device_identifier: row.device_identifier,
+      device_name: row.device_name,
+      model: row.model,
+      manufacturer: row.manufacturer,
+      organization_id: row.organization_id,
+      organization_name: row.organization_name,
+      department_id: row.department_id,
+      department_name: row.department_name,
+      employee_name: row.employee_name,
+      lat: row.lat,
+      lng: row.lng,
+      has_location: row.has_location,
+      location_updated_at: row.location_updated_at,
+      location_age_seconds: row.location_age_seconds === null ? null : Number(row.location_age_seconds),
+      battery_level: row.battery_level,
+      last_seen: row.last_seen,
+      last_seen_age_seconds: row.last_seen_age_seconds === null ? null : Number(row.last_seen_age_seconds),
+      is_online: row.is_online,
+      status: row.is_online ? "online" : "offline",
+    }));
+
+    // Dropdown data — only on the first page, and only what this caller is allowed to see.
+    let filters;
+    if (page === 1) {
+      const deptParams = [];
+      let deptWhere = "COALESCE(o.status, 'active') <> 'inactive'";
+      if (scopeOrgId) {
+        deptParams.push(scopeOrgId);
+        deptWhere += ` AND d.organization_id = $${deptParams.length}`;
+      }
+      if (isManager) {
+        deptParams.push(managedDeptId || 0);
+        deptWhere += ` AND d.id = $${deptParams.length}`;
+      }
+      const deptResult = await pool.query(
+        `SELECT d.id, d.name, d.organization_id FROM departments d JOIN organizations o ON o.id = d.organization_id WHERE ${deptWhere} ORDER BY d.name`,
+        deptParams
+      );
+      filters = { departments: deptResult.rows };
+      if (isSuperAdmin) {
+        const orgResult = await pool.query("SELECT id, name FROM organizations WHERE COALESCE(status, 'active') <> 'inactive' ORDER BY name");
+        filters.organizations = orgResult.rows;
+      }
+    }
+
+    res.json({
+      generated_at: new Date().toISOString(),
+      online_threshold_seconds: 90,
+      summary,
+      devices,
+      pagination: { page, limit, total_matching: totalMatching, total_pages: Math.max(1, Math.ceil(totalMatching / limit)) },
+      ...(filters ? { filters } : {}),
     });
   } catch (err) {
     console.error(err);

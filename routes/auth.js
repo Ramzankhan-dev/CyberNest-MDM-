@@ -6,6 +6,7 @@ const rateLimit = require("express-rate-limit");
 const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
 const logAudit = require("../utils/auditLog");
+const { notifyFailedLoginLockout } = require("../utils/adminNotifications");
 const { assignDeviceToLoggedInEmployee, AssignmentError } = require("../utils/deviceAssignment");
 const { sendOtpEmail } = require("../config/mailer");
 const { passwordRuleError } = require("../utils/passwordRules");
@@ -122,11 +123,19 @@ router.post("/login", loginRateLimiter, async (req, res) => {
     if (!validPassword || !user.password_hash) {
       const attempts = (user.failed_login_attempts || 0) + 1;
       const shouldLock = attempts >= orgSettings.max_failed_login_attempts;
+      const lockedUntil = shouldLock ? new Date(Date.now() + orgSettings.lockout_duration_minutes * 60 * 1000) : null;
       await pool.query(
         `UPDATE users SET failed_login_attempts = $1, locked_until = $2 WHERE id = $3`,
-        [shouldLock ? 0 : attempts, shouldLock ? new Date(Date.now() + orgSettings.lockout_duration_minutes * 60 * 1000) : null, user.id]
+        [shouldLock ? 0 : attempts, lockedUntil, user.id]
       );
       await logAudit({ userId: user.id, organizationId: user.organization_id, action: "login_failed", status: "failure", req, details: shouldLock ? "Wrong password — account locked" : "Wrong password" });
+
+      // Admin notification bell: ONE critical alert when the account actually
+      // locks (not on every wrong password). Best-effort — never changes the response.
+      if (shouldLock) {
+        const ip = req.headers["x-forwarded-for"] || req.socket?.remoteAddress || null;
+        await notifyFailedLoginLockout({ user, attempts, lockedUntil, ip });
+      }
       return res.status(401).json({ error: "Invalid email or password" });
     }
 
@@ -182,6 +191,7 @@ router.post("/login", loginRateLimiter, async (req, res) => {
         organization_id: user.organization_id, is_super_admin: !!user.is_super_admin,
         organization_name: user.is_super_admin ? null : (user.organization_name || null),
         department_name: departmentName,
+        avatar_url: user.avatar_url || null,
       },
     });
   } catch (err) {
@@ -396,6 +406,57 @@ router.post("/reset-password", async (req, res) => {
 });
 
 // ===================== PROFILE (existing) =====================
+
+// ---- Profile picture ----
+const AVATAR_MAX_CHARS = 150000; // data URL length; the client sends ~60 KB images
+const AVATAR_PATTERN = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
+
+router.get("/me", requireAuth, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT u.id, u.name, u.email, u.organization_id, u.avatar_url,
+              COALESCE(u.is_super_admin, FALSE) AS is_super_admin,
+              COALESCE(r.name, u.role) AS role
+         FROM users u
+         LEFT JOIN roles r ON r.id = u.role_id
+        WHERE u.id = $1`,
+      [req.user.id]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: "User not found" });
+    res.json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+router.put("/avatar", requireAuth, async (req, res) => {
+  try {
+    const image = req.body && req.body.image;
+    if (typeof image !== "string" || !AVATAR_PATTERN.test(image)) {
+      return res.status(400).json({ error: "Please upload a JPG, PNG or WebP image" });
+    }
+    if (image.length > AVATAR_MAX_CHARS) {
+      return res.status(413).json({ error: "Image is too large. Try a smaller photo." });
+    }
+    await pool.query("UPDATE users SET avatar_url = $1 WHERE id = $2", [image, req.user.id]);
+    res.json({ message: "Profile picture updated", avatar_url: image });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+router.delete("/avatar", requireAuth, async (req, res) => {
+  try {
+    await pool.query("UPDATE users SET avatar_url = NULL WHERE id = $1", [req.user.id]);
+    res.json({ message: "Profile picture removed", avatar_url: null });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
 
 router.patch("/change-password", requireAuth, async (req, res) => {
   try {
