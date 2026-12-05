@@ -16,6 +16,7 @@ const { installTemplateAppsOnDevice } = require("../utils/policyTemplates");
 const { checkPreApprovedForToken } = require("../utils/preApprovedDevices");
 const { deviceLabel } = require("../utils/deviceName");
 const { getProtectedPackages } = require("../utils/protectedApps");
+const { recordPolicyEvent, recordUnassignAll, findDeviceForUser, getCurrentAssignments, getAssignmentHistory } = require("../utils/devicePolicyHistory");
 
 const router = express.Router();
 
@@ -210,11 +211,14 @@ router.post("/confirm", async (req, res) => {
               await pool.query("UPDATE commands SET status = 'sent' WHERE id = $1", [cmdLog.rows[0].id]);
             } catch (e) { /* best-effort — enrollment still succeeds either way */ }
           }
-          await pool.query(
+          const inserted = await pool.query(
             `INSERT INTO device_policies (device_id, policy_id)
              SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM device_policies WHERE device_id = $1 AND policy_id = $2)`,
             [device.id, policy.id]
           );
+          if (inserted.rowCount) {
+            await recordPolicyEvent(pool, { deviceId: device.id, policyId: policy.id, policyName: policy.name, action: "assigned", source: "enrollment" });
+          }
         }
       }
     }
@@ -778,35 +782,19 @@ router.get("/:device_uid/current-policy", requireDevice, async (req, res) => {
 });
 
 // GET /api/devices/:device_uid/assigned-policy   (Dashboard-facing, admin auth)
-// The ACTIVE policies currently assigned to the device (newest first) — what the
-// Device Details "Currently assigned policy" panel shows. (/current-policy above
-// is for the Android agent only and needs the device token.)
+// Device Details -> "Currently assigned policy": every policy assigned to the
+// device right now. `policies` = the ACTIVE ones (newest first); `disabled` =
+// still assigned but the policy itself is disabled (no effect until enabled).
+// Reads the same source as /policy-history, so the two always agree.
+// (/current-policy above is for the Android agent only and needs the device token.)
 router.get("/:device_uid/assigned-policy", requireAuth, async (req, res) => {
   try {
-    const { device_uid } = req.params;
-    const params = [device_uid];
-    let orgCondition = "";
-    if (!req.user.is_super_admin) {
-      params.push(req.user.organization_id);
-      orgCondition = "AND dv.organization_id = $2";
-    }
-    const found = await pool.query(
-      `SELECT dv.id, COALESCE(dv.department_id, e.department_id) AS scope_department_id, e.role AS holder_role
-         FROM devices dv LEFT JOIN employees e ON e.device_id = dv.id
-        WHERE dv.device_uid = $1 ${orgCondition}`,
-      params
-    );
-    const device = found.rows[0];
+    const device = await findDeviceForUser(pool, req.user, req.params.device_uid);
     if (!device) return res.status(404).json({ error: "Device not found" });
-    if (req.user.role === "DepartmentManager") {
-      const managedDeptId = await getManagedDepartmentId(pool, req.user.id);
-      if (!managedDeptId || device.scope_department_id !== managedDeptId || device.holder_role === "DepartmentManager") {
-        return res.status(404).json({ error: "Device not found" });
-      }
-    }
 
-    const active = (await getDevicePolicies(pool, device.id)).reverse(); // newest assignment first
-    res.json({ policies: active, policy: active[0] || null });
+    const assigned = await getCurrentAssignments(pool, device.id);
+    const active = assigned.filter((p) => p.is_active);
+    res.json({ policies: active, disabled: assigned.filter((p) => !p.is_active), policy: active[0] || null });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -814,30 +802,16 @@ router.get("/:device_uid/assigned-policy", requireAuth, async (req, res) => {
 });
 
 // GET /api/devices/:device_uid/policy-history   (Dashboard-facing, admin auth)
-// Every policy this device has been assigned, most recent first — the
-// first row is the currently-effective one (same one /current-policy
-// returns); the rest is assignment history for visibility.
+// Complete audit log of every policy assigned to / unassigned from the device,
+// newest first. Each entry has action ("assigned" | "unassigned") and state
+// ("active" | "disabled" | "replaced" | "unassigned") — "active" entries are
+// exactly the policies /assigned-policy returns.
 router.get("/:device_uid/policy-history", requireAuth, async (req, res) => {
   try {
-    const { device_uid } = req.params;
-    const deviceCheck = await pool.query("SELECT organization_id FROM devices WHERE device_uid = $1", [device_uid]);
-    const device = deviceCheck.rows[0];
+    const device = await findDeviceForUser(pool, req.user, req.params.device_uid);
     if (!device) return res.status(404).json({ error: "Device not found" });
-    if (!req.user.is_super_admin && device.organization_id !== req.user.organization_id) {
-      return res.status(404).json({ error: "Device not found" });
-    }
 
-    const result = await pool.query(
-      `SELECT p.id, p.name, p.camera_blocked, p.bluetooth_blocked, p.wifi_restricted, p.mobile_data_blocked,
-              p.usb_transfer_blocked, p.kiosk_mode, dp.assigned_at
-       FROM device_policies dp
-       JOIN devices d ON dp.device_id = d.id
-       JOIN policies p ON dp.policy_id = p.id
-       WHERE d.device_uid = $1
-       ORDER BY dp.assigned_at DESC`,
-      [device_uid]
-    );
-    res.json({ history: result.rows });
+    res.json({ history: await getAssignmentHistory(pool, device.id) });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -967,22 +941,40 @@ router.patch("/:device_uid/apps/:package_name/status", requireDevice, async (req
   }
 });
 
-// DELETE /api/devices/:device_uid/policy   (unassign + reverse policy for THIS device only)
+// DELETE /api/devices/:device_uid/policy[?policy_id=N]
+// Unassign + reverse for THIS device only. With policy_id only that policy is
+// removed (rules another assigned policy still needs stay on); without it every
+// policy on the device is removed. Each removal is written to the assignment history.
 router.delete("/:device_uid/policy", requireAuth, blockSuperAdmin, async (req, res) => {
   try {
     const { device_uid } = req.params;
     const orgId = req.user.organization_id;
+    const onlyPolicyId = req.query.policy_id ? String(req.query.policy_id) : null;
 
     const deviceResult = await pool.query("SELECT * FROM devices WHERE device_uid = $1 AND organization_id = $2", [device_uid, orgId]);
     const device = deviceResult.rows[0];
     if (!device) return res.status(404).json({ error: "Selected device does not exist" });
 
-    // Reverse every policy assigned to this device (not just the latest one).
-    const allPolicies = await getDevicePolicies(pool, device.id);
-    const policy = allPolicies[allPolicies.length - 1];
+    const allPolicies = await getDevicePolicies(pool, device.id); // active ones, oldest first
+    let removedNames;
+    if (onlyPolicyId) {
+      const target = (await pool.query(
+        `SELECT p.name FROM device_policies dp JOIN policies p ON p.id = dp.policy_id
+          WHERE dp.device_id = $1 AND dp.policy_id::text = $2 LIMIT 1`,
+        [device.id, onlyPolicyId]
+      )).rows[0];
+      if (!target) return res.status(404).json({ error: "That policy is not assigned to this device" });
+      removedNames = [target.name];
+    } else {
+      removedNames = (await getCurrentAssignments(pool, device.id)).map((p) => p.name);
+    }
+    const remaining = onlyPolicyId ? allPolicies.filter((p) => String(p.id) !== onlyPolicyId) : [];
 
-    if (policy && device.fcm_token) {
-      const commands = buildUnblockDiff(mergePolicies(allPolicies), null);
+    if (allPolicies.length && device.fcm_token) {
+      const commands = [
+        ...buildUnblockDiff(mergePolicies(allPolicies), mergePolicies(remaining)),
+        ...(remaining.length ? buildCommandsForPolicy(pushView(mergePolicies(remaining))) : []),
+      ];
 
       for (const cmd of commands) {
         const cmdLog = await pool.query(
@@ -998,10 +990,15 @@ router.delete("/:device_uid/policy", requireAuth, blockSuperAdmin, async (req, r
       }
     }
 
-    await pool.query("DELETE FROM device_policies WHERE device_id = $1", [device.id]);
+    await recordUnassignAll(pool, { deviceId: device.id, policyIds: onlyPolicyId ? [onlyPolicyId] : null, userId: req.user.id, source: "device" });
+    if (onlyPolicyId) {
+      await pool.query("DELETE FROM device_policies WHERE device_id = $1 AND policy_id::text = $2", [device.id, onlyPolicyId]);
+    } else {
+      await pool.query("DELETE FROM device_policies WHERE device_id = $1", [device.id]);
+    }
 
-    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_policy_unassigned", status: "success", req, details: deviceLabel(device), deviceId: device.id });
-    res.json({ message: policy ? `Policy "${allPolicies.map((p) => p.name).join(", ")}" reversed and unassigned` : "No policy was assigned to this device" });
+    await logAudit({ userId: req.user.id, organizationId: orgId, action: "device_policy_unassigned", status: "success", req, details: `${removedNames.join(", ") || "none"} -> ${deviceLabel(device)}`, deviceId: device.id });
+    res.json({ message: removedNames.length ? `Policy "${removedNames.join(", ")}" reversed and unassigned` : "No policy was assigned to this device" });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });

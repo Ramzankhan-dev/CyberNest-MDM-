@@ -35,6 +35,15 @@ async function mergeIntoExisting(pool, keep, dupe, imei) {
       [dupe.id, keep.id]
     );
     await client.query("UPDATE device_policies SET device_id = $1 WHERE device_id = $2", [keep.id, dupe.id]);
+    // Keep the Device Details -> Assignment history of the merged enrollment.
+    // (Savepoint: a missing history table must not abort the merge.)
+    await client.query("SAVEPOINT policy_history_move");
+    try {
+      await client.query("UPDATE device_policy_history SET device_id = $1 WHERE device_id = $2", [keep.id, dupe.id]);
+      await client.query("RELEASE SAVEPOINT policy_history_move");
+    } catch (e) {
+      await client.query("ROLLBACK TO SAVEPOINT policy_history_move");
+    }
     await client.query("UPDATE commands SET device_id = $1 WHERE device_id = $2", [keep.id, dupe.id]);
     await client.query("DELETE FROM device_apps WHERE device_id = $1", [dupe.id]);
     // A pre-approved company device claimed by the new enrollment moves to the kept row

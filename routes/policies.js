@@ -11,6 +11,7 @@ const {
   mergePolicies, getDevicePolicies, getAssignedPolicies, isActive, pushView,
   buildCommandsForPolicy, buildUnblockDiff,
 } = require("../utils/policyCommands");
+const { recordPolicyEvent, recordUnassignAll } = require("../utils/devicePolicyHistory");
 
 const router = express.Router();
 
@@ -341,6 +342,9 @@ router.delete("/:id/unassign", requireAuth, blockSuperAdmin, orgAdminOnly, ownPo
       }
     }
 
+    for (const device of assignedDevices.rows) {
+      await recordUnassignAll(pool, { deviceId: device.id, policyIds: [id], userId: req.user.id, source: "policy_unassign_all" });
+    }
     await pool.query("DELETE FROM device_policies WHERE policy_id = $1", [id]);
     await pool.query("UPDATE departments SET default_policy_id = NULL WHERE default_policy_id = $1", [id]);
 
@@ -447,6 +451,7 @@ router.post("/:id/assign", requireAuth, requireRole("OrganizationAdmin", "Depart
 
     await pool.query(`DELETE FROM device_policies WHERE device_id = $1 AND policy_id = $2`, [device.id, policy.id]);
     await pool.query(`INSERT INTO device_policies (device_id, policy_id) VALUES ($1, $2)`, [device.id, policy.id]);
+    await recordPolicyEvent(pool, { deviceId: device.id, policyId: policy.id, policyName: policy.name, action: "assigned", userId: req.user.id, source: "device" });
     await logAudit({ userId: req.user.id, organizationId: policy.organization_id, action: "policy_assigned", status: "success", req, details: `${policy.name} -> ${deviceLabel(device)}`, deviceId: device.id });
 
     res.json({ message: `Policy "${policy.name}" applied to ${deviceLabel(device)}`, commands_sent: commands.map((c) => c.type) });
@@ -493,6 +498,7 @@ router.post("/:id/assign-department", requireAuth, requireRole("OrganizationAdmi
       }
       await pool.query(`DELETE FROM device_policies WHERE device_id = $1 AND policy_id = $2`, [device.id, policy.id]);
       await pool.query(`INSERT INTO device_policies (device_id, policy_id) VALUES ($1, $2)`, [device.id, policy.id]);
+      await recordPolicyEvent(pool, { deviceId: device.id, policyId: policy.id, policyName: policy.name, action: "assigned", userId: req.user.id, source: "department" });
       count++;
     }
 

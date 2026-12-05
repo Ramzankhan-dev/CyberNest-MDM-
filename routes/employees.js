@@ -10,6 +10,7 @@ const { deviceNameSql } = require("../utils/deviceName");
 const { isEmailVerified, consumeVerification, NOT_VERIFIED_MESSAGE } = require("../utils/emailVerification");
 const admin = require("../config/firebase");
 const { getDevicePolicies, isActive, mergePolicies, pushView, buildCommandsForPolicy, buildUnblockDiff } = require("../utils/policyCommands");
+const { recordPolicyEvent, recordUnassignAll } = require("../utils/devicePolicyHistory");
 const { passwordRuleError } = require("../utils/passwordRules");
 
 const router = express.Router();
@@ -559,6 +560,7 @@ router.patch("/:id/department", requireAuth, blockSuperAdmin, requireRole("Organ
         const oldDept2 = (await pool.query("SELECT default_policy_id FROM departments WHERE id = $1", [empRow.department_id])).rows[0];
         const oldId = oldDept2?.default_policy_id;
         if (oldId && String(oldId) !== String(dept.default_policy_id)) {
+          await recordUnassignAll(pool, { deviceId: movedDeviceId, policyIds: [oldId], userId: req.user.id, source: "department_change" });
           await pool.query("DELETE FROM device_policies WHERE device_id = $1 AND policy_id = $2", [movedDeviceId, oldId]);
         }
         if (dept.default_policy_id) {
@@ -566,6 +568,7 @@ router.patch("/:id/department", requireAuth, blockSuperAdmin, requireRole("Organ
           if (np && (np.status || "active") === "active") {
             await pool.query("DELETE FROM device_policies WHERE device_id = $1 AND policy_id = $2", [movedDeviceId, dept.default_policy_id]);
             await pool.query("INSERT INTO device_policies (device_id, policy_id) VALUES ($1, $2)", [movedDeviceId, dept.default_policy_id]);
+            await recordPolicyEvent(pool, { deviceId: movedDeviceId, policyId: dept.default_policy_id, action: "assigned", userId: req.user.id, source: "department_change" });
           }
         }
       } catch (e) {
