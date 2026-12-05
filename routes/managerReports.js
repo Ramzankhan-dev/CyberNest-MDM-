@@ -158,7 +158,7 @@ const ENTITIES = {
       camera_blocked: ["Camera blocked", "p.camera_blocked"],
       bluetooth_blocked: ["Bluetooth blocked", "p.bluetooth_blocked"],
       wifi_restricted: ["Wi-Fi restricted", "p.wifi_restricted"],
-      mobile_data_blocked: ["Mobile data restricted", "p.mobile_data_blocked"],
+      mobile_data_blocked: ["Mobile data always on", "p.mobile_data_blocked"],
       usb_transfer_blocked: ["USB blocked", "p.usb_transfer_blocked"],
       kiosk_mode: ["Kiosk", "p.kiosk_mode"],
       working_hours_start: ["Hours from", "p.working_hours_start"],

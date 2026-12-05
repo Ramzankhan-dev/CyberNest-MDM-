@@ -254,7 +254,7 @@ const FAQ_SEED = [
   },
   {
     question: "How do I lock, unlock, ring, restart or sync a device?",
-    answer: "Open the device's details → Commands tab. It has one button per restriction that shows the action for the current state — Block/Unblock camera, Bluetooth, Wi-Fi, mobile data and location, Lock/Unlock, Enable/Disable Kiosk — plus Ring, Sync, Refresh Policy, Restart and Wipe. These are carried out by the CyberNest Agent, so the phone must be online and the Agent must be Device Owner. You can also send commands to many devices at once from the Command Center; results appear in Command history.",
+    answer: "Open the device's details → Commands tab. It has one button per restriction that shows the action for the current state — Block/Unblock camera and Bluetooth, Lock/Unlock, Enable/Disable Kiosk — plus Ring, Sync, Refresh Policy, Restart and Wipe. These are carried out by the CyberNest Agent, so the phone must be online and the Agent must be Device Owner. You can also send commands to many devices at once from the Command Center; results appear in Command history.",
     category: "Devices",
     allowed_roles: ["OrganizationAdmin", "DepartmentManager"],
     keywords: "lock unlock ring restart sync remote command device secure commands tab toggle wifi mobile data location",
@@ -347,7 +347,7 @@ const FAQ_SEED = [
   },
   {
     question: "What restrictions can a policy enforce?",
-    answer: "• Device restrictions: block camera, Bluetooth, Wi-Fi, mobile data, USB file transfer, screenshots, USB debugging, mobile hotspot, airplane mode, location services, factory reset, unknown sources (sideloading) and the Play Store.\n• Password policy: require a screen lock, minimum length (4–16), max failed attempts (1–20), auto-lock (minutes).\n• Application policy: blocked app packages.\n• Kiosk policy: lock the phone to one app.\n• Working hours: camera, Bluetooth and kiosk switch on only inside a time window.",
+    answer: "• Device restrictions: block camera, Bluetooth, Wi-Fi, USB file transfer, screenshots, USB debugging, mobile hotspot, airplane mode, location services, factory reset, unknown sources (sideloading) and the Play Store; 'Mobile data (always on)' keeps mobile data switched on so the phone stays reachable.\n• Password policy: require a screen lock, minimum length (4–16), max failed attempts (1–20), auto-lock (minutes).\n• Application policy: blocked app packages.\n• Kiosk policy: lock the phone to one app.\n• Working hours: camera, Bluetooth and kiosk switch on only inside a time window.",
     category: "Policies",
     allowed_roles: ["SuperAdmin", "OrganizationAdmin", "DepartmentManager"],
     keywords: "restrictions policy enforce camera bluetooth wifi usb screenshot hotspot password kiosk what can",
