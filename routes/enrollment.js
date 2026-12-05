@@ -3,7 +3,6 @@ const pool = require("../config/db");
 const requireAuth = require("../middleware/auth");
 const requireRole = require("../middleware/roles");
 const logAudit = require("../utils/auditLog");
-const { deviceNameSql } = require("../utils/deviceName");
 const { checkPreApprovedForToken } = require("../utils/preApprovedDevices");
 
 const router = express.Router();
@@ -95,7 +94,7 @@ router.get("/history", requireAuth, async (req, res) => {
     if (!orgId) return res.status(400).json({ error: "organization_id is required" });
 
     const result = await pool.query(
-      `SELECT dv.id, dv.device_uid, ${deviceNameSql("dv")} AS device_name, dv.model, dv.status, dv.enrollment_method, dv.enrolled_at, dv.last_seen,
+      `SELECT dv.id, dv.device_uid, dv.model, dv.status, dv.enrollment_method, dv.enrolled_at, dv.last_seen,
               dv.token_expires_at, e.name AS assigned_employee_name, dv.employee_name, ep.name AS profile_name
        FROM devices dv
        LEFT JOIN employees e ON e.device_id = dv.id
